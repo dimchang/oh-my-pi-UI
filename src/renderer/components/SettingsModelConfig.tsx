@@ -15,6 +15,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useApp } from '../store';
 import { AddModelModal } from './AddModelModal';
+import { ModelLimitsModal } from './ModelLimitsModal';
 import { modelKey } from '../utils/path-key';
 import { reloadCurrentSession } from '../utils/reload-session';
 import { dropProviderFromCache, fetchAvailableModels } from '../utils/available-models';
@@ -33,6 +34,8 @@ export const SettingsModelConfig: React.FC = () => {
   const [addOpen, setAddOpen] = useState(false);
   /** 编辑模式：editingId 设置后 AddModelModal 进入编辑模式 */
   const [editingId, setEditingId] = useState<string | null>(null);
+  /** 单模型参数编辑（上下文/最大输出）：与 provider 级编辑分离，每个模型一份 */
+  const [limitsModel, setLimitsModel] = useState<{ pid: string; model: ModelInfo } | null>(null);
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
   const [busy, setBusy] = useState('');
   const [error, setError] = useState('');
@@ -350,6 +353,19 @@ export const SettingsModelConfig: React.FC = () => {
                         {m.contextWindow ? (
                           <span className="provider-model-meta">{formatCtx(m.contextWindow)}</span>
                         ) : null}
+                        {/* 每个模型独立的参数入口：不能和 provider 级「编辑」混用（同 provider 多模型需分开设置） */}
+                        <button
+                          type="button"
+                          className="model-edit-btn"
+                          title="设置该模型的上下文大小 / 最大输出（写入 models.yml）"
+                          onClick={(e) => {
+                            e.preventDefault();
+                            e.stopPropagation();
+                            setLimitsModel({ pid, model: m });
+                          }}
+                        >
+                          参数
+                        </button>
                       </label>
                     );
                   })}
@@ -382,6 +398,19 @@ export const SettingsModelConfig: React.FC = () => {
           onClose={() => setAddOpen(false)}
           onSaved={() => {
             setAddOpen(false);
+            refresh();
+          }}
+        />
+      )}
+
+      {limitsModel && (
+        <ModelLimitsModal
+          key={`limits-${limitsModel.pid}-${limitsModel.model.id}`}
+          providerId={limitsModel.pid}
+          model={limitsModel.model}
+          onClose={() => setLimitsModel(null)}
+          onSaved={() => {
+            setLimitsModel(null);
             refresh();
           }}
         />

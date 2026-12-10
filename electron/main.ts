@@ -33,10 +33,12 @@ import { listSkills, readSkillDetail, setSkillEnabled, uninstallSkill } from './
 import { loadAutomations, saveAutomations, recordAutomationRun, startAutomationTicker } from './automations';
 import { WecomBridge } from './wecom-bridge';
 import { FeishuBridge } from './feishu-bridge';
+import { LocalApiBridge } from './local-api-bridge';
+import { ompAgentDir } from '../src/shared/omp-paths';
 import { OmpBackendService, WorkspacesConflictError } from './backend-service';
 import { RemoteAuthManager } from './remote-auth';
 import { RemoteServer } from './remote-server';
-import { IPC, type WecomBridgeConfig, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type HookFileConfig, type HookFileInfo, type CustomCssConfig, type AutomationsFile, type AutomationRun } from '../src/shared/ipc-channels';
+import { IPC, type WecomBridgeConfig, type LocalApiBridgeConfig, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type HookFileConfig, type HookFileInfo, type CustomCssConfig, type AutomationsFile, type AutomationRun, type FilePreview } from '../src/shared/ipc-channels';
 import type { RpcCommand, ModelInfo } from '../src/shared/rpc-types';
 import type { RemoteConfig, RemoteEventEnvelope } from '../src/shared/remote-types';
 
@@ -116,6 +118,7 @@ let forceQuit = false;
 let appQuitting = false;
 let wecomBridge: WecomBridge | null = null;
 let feishuBridge: FeishuBridge | null = null;
+let localApiBridge: LocalApiBridge | null = null;
 
 // 单实例（仅打包版，dev 仍可与打包版并行调试）：重复启动会出现两个主进程——两个 automation ticker
 // 各凭自己的内存缓存把同一定时任务各触发一次、两套消息桥抢同一机器人长连接、并发覆盖同一批 userData JSON。
@@ -258,7 +261,10 @@ function resolveWindowIcon(): string | undefined {
 function createWindow(): void {
   const icon = resolveWindowIcon();
   mainWindow = new BrowserWindow({
-    width: 1280, height: 840, minWidth: 900, minHeight: 600,
+    // minWidth 1000：侧栏 268 + 主区最小 480 + 预览面板最小 240 + 分隔条 10 ≈ 998。
+    // 原来 900 撑不住三栏，缩窗会把主区压成一条缝、底部控件叠到预览页上。
+    width: 1280, height: 840, minWidth: 1000, minHeight: 600,
+    show: false,
     backgroundColor: '#0d1117', title: 'OMP — Codex',
     ...(icon ? { icon } : {}),
     frame: !USE_CUSTOM_TITLE_BAR,
@@ -271,6 +277,12 @@ function createWindow(): void {
       // 若未来 preload 完全不触碰 Node API，可开启 sandbox: true 进一步收紧）。
       sandbox: false,
     },
+  });
+  mainWindow.once('ready-to-show', () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
   });
   mainWindow.on('closed', () => { mainWindow = null; appendDiag('window closed'); });
   // 任务栏闪动（0.5.23）：用户切回窗口（聚焦）或隐藏到托盘即停止闪动
@@ -607,6 +619,46 @@ function registerIpc(): void {
     const res = await shell.openPath(path.normalize(dirPath));
     if (res) throw new Error(res);
   });
+  // 应用内文件预览：按扩展名分类，图片转 DataURL，HTML/文本读原文。上限 8MB，避免把巨型日志拖进渲染层。
+  ipcMain.handle(IPC.ReadFilePreview, async (_e, filePath: string): Promise<FilePreview> => {
+    const full = path.resolve(String(filePath || ''));
+    const name = path.basename(full);
+    const fail = (error: string, extra?: Partial<FilePreview>): FilePreview => ({
+      ok: false, kind: 'binary', name, path: full, ...extra, error,
+    });
+    try {
+      const st = await fs.promises.stat(full);
+      if (!st.isFile()) return fail('目标不是文件');
+      if (st.size > 8 * 1024 * 1024) return fail('文件超过 8MB，暂不支持预览', { size: st.size });
+      const ext = path.extname(full).toLowerCase();
+      const IMG: Record<string, string> = {
+        '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif',
+        '.webp': 'image/webp', '.bmp': 'image/bmp', '.ico': 'image/x-icon',
+        '.svg': 'image/svg+xml', '.avif': 'image/avif',
+      };
+      if (IMG[ext]) {
+        const buf = await fs.promises.readFile(full);
+        return { ok: true, kind: 'image', name, path: full, size: st.size, mime: IMG[ext], dataUrl: `data:${IMG[ext]};base64,${buf.toString('base64')}` };
+      }
+      if (ext === '.html' || ext === '.htm') {
+        return { ok: true, kind: 'html', name, path: full, size: st.size, text: await fs.promises.readFile(full, 'utf8') };
+      }
+      if (ext === '.md' || ext === '.markdown') {
+        return { ok: true, kind: 'markdown', name, path: full, size: st.size, text: await fs.promises.readFile(full, 'utf8') };
+      }
+      const TEXT_EXT = new Set([
+        '.txt', '.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.json', '.css', '.scss', '.less',
+        '.yml', '.yaml', '.xml', '.py', '.java', '.go', '.rs', '.c', '.h', '.cpp', '.hpp',
+        '.sh', '.bat', '.cmd', '.ps1', '.log', '.csv', '.tsv', '.sql', '.ini', '.toml', '.env', '.gitignore',
+      ]);
+      if (TEXT_EXT.has(ext)) {
+        return { ok: true, kind: 'text', name, path: full, size: st.size, text: await fs.promises.readFile(full, 'utf8') };
+      }
+      return fail(`暂不支持预览 .${ext.replace('.', '') || '?'} 文件`, { size: st.size });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
+  });
   ipcMain.handle(IPC.OpenInBrowser, async (_e, browser: 'chrome' | 'edge', url: string) => {
     if (!/^https?:\/\//i.test(url)) throw new Error('仅允许打开 http/https 链接');
     try { new URL(url); } catch { throw new Error('无效的 URL'); }
@@ -749,6 +801,18 @@ function registerIpc(): void {
     if (!remoteServer) throw new Error('remoteServer not initialized');
     return await remoteServer.reloadTlsContext();
   });
+
+  // ---- 本地控制桥（仅桌面端） ----
+  ipcMain.handle(IPC.LocalApiGet, async () => localApiBridge?.status() ?? null);
+  ipcMain.handle(IPC.LocalApiSave, async (_e, cfg: LocalApiBridgeConfig) => {
+    if (!localApiBridge) throw new Error('local-api bridge not initialized');
+    return await localApiBridge.saveConfig(cfg);
+  });
+  ipcMain.handle(IPC.LocalApiRegenerateToken, async () => {
+    if (!localApiBridge) throw new Error('local-api bridge not initialized');
+    return await localApiBridge.regenerateToken();
+  });
+  ipcMain.handle(IPC.LocalApiGetToken, async () => localApiBridge?.getToken() ?? '');
 
   // ---- 自定义标题栏 ----
   if (USE_CUSTOM_TITLE_BAR) {
@@ -897,27 +961,34 @@ app.whenReady().then(async () => {
       backendService?.trackPoolFrame(sessionPath, frame);
       wecomBridge?.handleFrame(sessionPath, frame as Record<string, unknown>);
       feishuBridge?.handleFrame(sessionPath, frame as Record<string, unknown>);
+      localApiBridge?.handleFrame(sessionPath, frame);
       backendService?.emitEvent(IPC.RpcEvent, { ...(frame as object), __sessionPath: sessionPath }, 'all');
     },
-    onReady: (sessionPath) => backendService?.emitEvent(IPC.RpcReady, sessionPath, 'all'),
+    onReady: (sessionPath) => {
+      localApiBridge?.handleReady(sessionPath);
+      backendService?.emitEvent(IPC.RpcReady, sessionPath, 'all');
+    },
     onExit: (sessionPath, code) => {
       backendService?.handlePoolSessionExit(sessionPath);
       wecomBridge?.handleProcessExit(sessionPath);
       feishuBridge?.handleProcessExit(sessionPath);
+      localApiBridge?.handleProcessExit(sessionPath, code);
       backendService?.emitEvent(IPC.OmpExit, { sessionPath, code }, 'all');
     },
     onReplaced: (sessionPath) => {
       backendService?.handlePoolSessionExit(sessionPath);
       wecomBridge?.handleProcessExit(sessionPath);
       feishuBridge?.handleProcessExit(sessionPath);
+      localApiBridge?.handleProcessExit(sessionPath, null);
     },
     onStderr: (sessionPath, line) => backendService?.emitEvent(IPC.OmpStderr, { sessionPath, line }, 'all'),
     onLog: (line) => { /* pool 内部日志（如 LRU 淘汰），静默 */ },
   });
 
-  // 消息桥（企微 + 飞书）：主进程常驻（渲染层最小化/关闭都不影响），帧流经 pool onFrame 喂入。
+  // 消息桥（企微 + 飞书 + 本地控制桥）：主进程常驻（渲染层最小化/关闭都不影响），帧流经 pool onFrame 喂入。
   wecomBridge = new WecomBridge();
   feishuBridge = new FeishuBridge();
+  localApiBridge = new LocalApiBridge();
   void (async () => {
     try {
       const wf = await backendService!.loadWorkspacesFile();
@@ -950,6 +1021,37 @@ app.whenReady().then(async () => {
         channelLabel: 'feishu',
       });
       await ensureCwd(feishuBridge!);
+      await localApiBridge!.init({
+        pool: pool!,
+        userDataDir,
+        resolveHooks: async (sessionPath?: string) => {
+          const w = await backendService!.loadWorkspacesFile();
+          return resolveHookArgs(w.hooks, sessionPath);
+        },
+        resolveSystemPrompt: async () => (await backendService!.loadWorkspacesFile()).systemPrompt,
+        resolveIntentTracing: async () => Boolean((await backendService!.loadWorkspacesFile()).intentTracing),
+        resolveDefaultModel: async () => {
+          const wf = await backendService!.loadWorkspacesFile();
+          const m = wf.lastModel;
+          return m?.provider && m?.id ? `${m.provider}/${m.id}` : undefined;
+        },
+        getWorkspaces: async () => (await backendService!.loadWorkspacesFile()).workspaces,
+        listSessions: (cwd?: string) => listSessions(cwd),
+        readSessionMessages: (sessionPath: string) => readSessionMessages(sessionPath),
+        sessionsRootDir: () => path.join(ompAgentDir(), 'sessions'),
+        getInfo: () => ({ uiVersion: UI_VERSION, ompVersion: ompVersion || 'unknown', ompPath }),
+        defaultCwd: firstCwd,
+        onStatusChange: (status) => sendToRenderer(IPC.LocalApiChanged, status),
+        onActivity: (event) => {
+          if (event.focus !== false && mainWindow && !mainWindow.isDestroyed()) {
+            if (mainWindow.isMinimized()) mainWindow.restore();
+            if (!mainWindow.isVisible()) mainWindow.show();
+            mainWindow.focus();
+          }
+          sendToRenderer(IPC.LocalApiActivity, event);
+        },
+        log: (line) => appendDiag(line),
+      });
     } catch (e) {
       appendDiag(`[bridge] init failed: ${e instanceof Error ? e.message : String(e)}`);
     }
@@ -1027,6 +1129,7 @@ app.on('window-all-closed', () => {
   }
   wecomBridge?.dispose();
   feishuBridge?.dispose();
+  void localApiBridge?.dispose();
   pool?.killAll();
   if (process.platform !== 'darwin') app.quit();
 });
@@ -1040,6 +1143,7 @@ app.on('before-quit', () => {
   }
   wecomBridge?.dispose();
   feishuBridge?.dispose();
+  void localApiBridge?.dispose();
   pool?.killAll();
 });
 

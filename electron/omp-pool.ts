@@ -48,9 +48,9 @@ export interface PoolEvents {
 const DEFAULT_MAX_POOL = 5;
 const SPAWN_TIMEOUT_MS = 30_000;
 
-/** 尚未落盘的临时会话 key：渲染层新建（__new_）与企微/飞书桥自动建会话（__wecom_/__feishu_）。 */
+/** 尚未落盘的临时会话 key：渲染层新建（__new_）、企微/飞书桥（__wecom_/__feishu_）与本地控制桥（__bridge_）。 */
 function isTempKey(key: string): boolean {
-  return /^__(new|wecom|feishu)_/.test(key);
+  return /^__(new|wecom|feishu|bridge)_/.test(key);
 }
 
 /** 比较两组 hook 路径是否等价（忽略顺序与重复）。 */

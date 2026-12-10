@@ -41,7 +41,8 @@ const EntryNode: React.FC<{
   version: number;
   onToggle: (entry: FileEntry) => void;
   onOpenMenu: (entry: FileEntry, x: number, y: number) => void;
-}> = ({ entry, depth, expanded, version, onToggle, onOpenMenu }) => {
+  onOpenFile: (entry: FileEntry) => void;
+}> = ({ entry, depth, expanded, version, onToggle, onOpenMenu, onOpenFile }) => {
   const isOpen = expanded.has(entry.path);
   const iconName = entry.isDir ? (isOpen ? 'folderOpen' : 'folder') : 'file';
   return (
@@ -49,7 +50,7 @@ const EntryNode: React.FC<{
       <div
         className="ft-item"
         style={{ paddingLeft: 12 + depth * 16 }}
-        onClick={() => onToggle(entry)}
+        onClick={() => (entry.isDir ? onToggle(entry) : onOpenFile(entry))}
         onContextMenu={(e) => {
           e.preventDefault();
           onOpenMenu(entry, e.clientX, e.clientY);
@@ -61,7 +62,7 @@ const EntryNode: React.FC<{
         {!entry.isDir && <span className="ft-size">{formatSize(entry.size)}</span>}
       </div>
       {entry.isDir && isOpen && (
-        <DirChildren dir={entry.path} depth={depth + 1} expanded={expanded} version={version} onToggle={onToggle} onOpenMenu={onOpenMenu} />
+        <DirChildren dir={entry.path} depth={depth + 1} expanded={expanded} version={version} onToggle={onToggle} onOpenMenu={onOpenMenu} onOpenFile={onOpenFile} />
       )}
     </div>
   );
@@ -74,7 +75,8 @@ const DirChildren: React.FC<{
   version: number;
   onToggle: (entry: FileEntry) => void;
   onOpenMenu: (entry: FileEntry, x: number, y: number) => void;
-}> = ({ dir, depth, expanded, version, onToggle, onOpenMenu }) => {
+  onOpenFile: (entry: FileEntry) => void;
+}> = ({ dir, depth, expanded, version, onToggle, onOpenMenu, onOpenFile }) => {
   const [kids, setKids] = useState<FileEntry[]>([]);
   const [err, setErr] = useState('');
   useEffect(() => {
@@ -92,7 +94,7 @@ const DirChildren: React.FC<{
   if (err) {
     return <div className="panel-empty" style={{ paddingLeft: 12 + depth * 16 }}>{err}</div>;
   }
-  return <>{kids.map((e) => <EntryNode key={e.path} entry={e} depth={depth} expanded={expanded} version={version} onToggle={onToggle} onOpenMenu={onOpenMenu} />)}</>;
+  return <>{kids.map((e) => <EntryNode key={e.path} entry={e} depth={depth} expanded={expanded} version={version} onToggle={onToggle} onOpenMenu={onOpenMenu} onOpenFile={onOpenFile} />)}</>;
 };
 
 export const FileTree: React.FC<{ cwd: string }> = ({ cwd }) => {
@@ -103,8 +105,15 @@ export const FileTree: React.FC<{ cwd: string }> = ({ cwd }) => {
   const [version, setVersion] = useState(0);
   const [fileMenu, setFileMenu] = useState<FileMenuState | null>(null);
   const pushToast = useApp((s) => s.pushToast);
+  const setPreviewPath = useApp((s) => s.setPreviewPath);
   /** 根目录加载序号：快速切换工作区时只认最后一次请求，防止慢的旧 cwd 结果覆盖新 cwd */
   const loadSeqRef = React.useRef(0);
+
+  /** 左键点文件 → 右栏应用内预览（HTML/图片/Markdown/文本）；目录仍走展开。 */
+  const handleOpenFile = useCallback((entry: FileEntry) => {
+    if (entry.isDir) return;
+    setPreviewPath(entry.path);
+  }, [setPreviewPath]);
 
   const load = useCallback((dir: string) => {
     const seq = ++loadSeqRef.current;
@@ -188,7 +197,7 @@ export const FileTree: React.FC<{ cwd: string }> = ({ cwd }) => {
         <div className="panel-empty">空目录</div>
       ) : (
         <div className="ft-list">
-          {entries.map((e) => <EntryNode key={e.path} entry={e} depth={1} expanded={expanded} version={version} onToggle={toggle} onOpenMenu={openMenu} />)}
+          {entries.map((e) => <EntryNode key={e.path} entry={e} depth={1} expanded={expanded} version={version} onToggle={toggle} onOpenMenu={openMenu} onOpenFile={handleOpenFile} />)}
         </div>
       )}
       {fileMenu && createPortal(
@@ -197,6 +206,9 @@ export const FileTree: React.FC<{ cwd: string }> = ({ cwd }) => {
           style={{ ...clampMenuPos(fileMenu.x, fileMenu.y), position: 'fixed' }}
           onClick={(e) => e.stopPropagation()}
         >
+          {!fileMenu.entry.isDir && (
+            <div className="ctx-item" onClick={() => { closeMenu(); setPreviewPath(fileMenu.entry.path); }}>预览</div>
+          )}
           <div className="ctx-item" onClick={() => void handleOpen(fileMenu.entry)}>
             {fileMenu.entry.isDir ? '在资源管理器中打开' : '用系统应用打开'}
           </div>

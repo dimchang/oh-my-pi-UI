@@ -18,6 +18,7 @@ import type {
   TodoItem,
 } from '../shared/rpc-types';
 import type { SessionSummary, Workspace, WorkspacesFile, ApprovalMode, AcquireOptions, AppearanceConfig, HookFileConfig, CustomCssConfig, AutomationTask, SessionTailInfo } from '../shared/ipc-channels';
+import { clampPanelWidth } from './utils/panel-width';
 import type { RemoteStatusSnapshot } from '../shared/remote-types';
 export type { SessionTailInfo } from '../shared/ipc-channels';
 import type { SkillInfo } from '../shared/ipc-channels';
@@ -318,8 +319,14 @@ interface AppState {
   sessionStats?: { totalTokens?: number; totalCost?: number; messageCount?: number };
   /** 右栏 Diff 面板内容：从 tool_execution_end 结果中提取的 unified diff 列表。 */
   diffs: Array<{ toolName: string; diff: string }>;
-  /** 右栏标签：off|files|diff|todo|jobs */
-  rightPanel: 'off' | 'files' | 'todo' | 'diff' | 'jobs';
+  /** 右栏标签：off|files|diff|todo|jobs|preview */
+  rightPanel: 'off' | 'files' | 'todo' | 'diff' | 'jobs' | 'preview';
+  /** 预览面板当前展示的文件绝对路径（rightPanel='preview' 时使用） */
+  previewPath: string | null;
+  setPreviewPath(p: string | null): void;
+  /** 右栏宽度（px）：可由分隔条拖拽调整，持久化到 localStorage */
+  rightPanelWidth: number;
+  setRightPanelWidth(w: number): void;
   /** 主工作区视图：chat=对话，skills=技能/插件面板，automation=定时任务面板 */
   mainView: 'chat' | 'skills' | 'automation';
   setMainView(v: 'chat' | 'skills' | 'automation'): void;
@@ -333,9 +340,9 @@ interface AppState {
   /** 配置页是否打开（全屏 overlay） */
   settingsOpen: boolean;
   /** 配置页左侧当前选中标签 */
-  settingsTab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'remote';
+  settingsTab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'localApi' | 'remote';
   setSettingsOpen(v: boolean): void;
-  setSettingsTab(tab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'remote'): void;
+  setSettingsTab(tab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'localApi' | 'remote'): void;
   /** 远程访问状态（桌面端状态栏徽标 & 设置页共享） */
   remoteStatus: RemoteStatusSnapshot | null;
   /** workpaces.json 乐观并发版本号 */
@@ -980,6 +987,13 @@ export const useApp = create<AppState>((set, get) => ({
   retryStartedAt: 0,
   compactionInfo: '',
   rightPanel: 'off',
+  previewPath: null,
+  rightPanelWidth: (() => {
+    try {
+      const v = Number(localStorage.getItem('omp-ui:rightPanelWidth'));
+      return Number.isFinite(v) && v >= 240 ? v : 280;
+    } catch { return 280; }
+  })(),
   diffs: [],
   mainView: 'chat',
   automations: [],
@@ -998,6 +1012,14 @@ export const useApp = create<AppState>((set, get) => ({
 
   setReady: (v) => set({ ready: v }),
   setMainView: (v) => set({ mainView: v }),
+  setPreviewPath: (p) => set(p ? { previewPath: p, rightPanel: 'preview' } : { previewPath: null }),
+  setRightPanelWidth: (w) => {
+    // 上限统一由 utils/panel-width.ts 计算（保证主区 ≥ 480px）：
+    // localStorage 里可能存着旧版本留下的超大值，启动/缩窗时也要能被夹回来。
+    const clamped = clampPanelWidth(w);
+    set({ rightPanelWidth: clamped });
+    try { localStorage.setItem('omp-ui:rightPanelWidth', String(clamped)); } catch { /* 隐私模式写入失败可忽略 */ }
+  },
   setAutomations: (tasks) => set({ automations: tasks }),
   setSettingsOpen: (v) => set({ settingsOpen: v }),
   setSettingsTab: (tab) => set({ settingsTab: tab }),

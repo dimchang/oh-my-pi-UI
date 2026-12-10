@@ -29,6 +29,8 @@ export const IPC = {
   OpenInBrowser: 'shell:open-in-browser', // (browser: 'chrome'|'edge', url: string) => Promise<void> — 用指定浏览器打开链接（找不到时回退系统默认）
   ClipboardWriteText: 'clipboard:write-text', // (text: string) => Promise<void> — 写系统剪贴板
   ShowItemInFolder: 'shell:show-item-in-folder', // (fullPath: string) => Promise<void> — 在文件管理器中定位文件
+  /** 读取本地文件用于应用内预览（HTML/图片/Markdown/文本），限制 8MB。 */
+  ReadFilePreview: 'shell:read-file-preview', // (filePath: string) => Promise<FilePreview>
   ShowSaveDialog: 'dialog:save', // (defaultPath?: string) => Promise<string | null>
   ListFiles: 'fs:list-files', // (dirPath: string) => Promise<FileEntry[]>
   RendererReady: 'renderer:ready', // () => void — 渲染进程就绪（多进程下不再直接起 omp，仅通知）
@@ -141,6 +143,14 @@ export const IPC = {
   RemoteUiResolved: 'remote:ui-resolved',
   RemoteWorkspacesChanged: 'remote:workspaces-changed',
   RemoteSessionsChanged: 'remote:sessions-changed',
+
+  // 本地控制桥（local-api bridge，仅桌面端设置页管理，禁止远程通过 /api/invoke 调用）
+  LocalApiGet: 'local-api:get', // () => Promise<LocalApiBridgeStatus>
+  LocalApiSave: 'local-api:save', // (cfg: LocalApiBridgeConfig) => Promise<LocalApiBridgeStatus>
+  LocalApiRegenerateToken: 'local-api:regenerate-token', // () => Promise<LocalApiBridgeStatus>
+  LocalApiGetToken: 'local-api:get-token', // () => Promise<string>
+  LocalApiChanged: 'local-api:changed', // (status: LocalApiBridgeStatus)
+  LocalApiActivity: 'local-api:activity', // (event: LocalApiActivityEvent) — main → renderer：本地控制桥建会话/发消息，驱动桌面端实时展示
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];
@@ -203,6 +213,20 @@ export interface PickedFile {
 }
 
 /** 文件树条目 */
+/** 应用内文件预览结果（ReadFilePreview）。
+ *  html → iframe srcdoc 渲染；image → img DataURL；markdown → 渲染；text → 纯文本；binary → 不支持 */
+export interface FilePreview {
+  ok: boolean;
+  kind: 'html' | 'image' | 'markdown' | 'text' | 'binary';
+  name: string;
+  path: string;
+  size?: number;
+  mime?: string;
+  text?: string;
+  dataUrl?: string;
+  error?: string;
+}
+
 export interface FileEntry {
   name: string;
   path: string;
@@ -500,6 +524,40 @@ export interface WecomBridgeStatus {
   activeChats: string[];
 }
 
+// ---- 本地控制桥（local-api bridge）----
+
+/** 本地控制桥持久化配置（userData/local-api-bridge.json） */
+export interface LocalApiBridgeConfig {
+  enabled: boolean;
+  port: number;
+  token: string;
+  cwd: string;
+  approvalMode: ApprovalMode;
+  allowRawRpc: boolean;
+}
+
+/** 本地控制桥运行状态（IPC 查询/推送，不直接下发完整明文 token） */
+export interface LocalApiBridgeStatus {
+  enabled: boolean;
+  listening: boolean;
+  host: '127.0.0.1';
+  port: number;
+  actualPort: number;
+  cwd: string;
+  approvalMode: ApprovalMode;
+  allowRawRpc: boolean;
+  hasToken: boolean;
+  tokenPreview: string;
+  sseClients: number;
+  pendingRequests: number;
+  lastError?: string;
+}
+
+/** 本地控制桥操作同步事件（main → 桌面端 renderer，实时渲染外部发起的会话/提示词） */
+export type LocalApiActivityEvent =
+  | { kind: 'session_opened'; sessionPath: string; cwd: string; resumed: boolean; focus?: boolean }
+  | { kind: 'prompt_sent'; sessionPath: string; cwd: string; message: string; mode: 'prompt' | 'steer' | 'follow_up'; focus?: boolean };
+
 // ---- 模型配置：omp 原生 ~/.omp/agent/models.yml ----
 
 /** models.yml 里 provider 下单个模型的定义（自定义 provider 手填模型时用，字段与 omp ModelDefinition 对齐，只保留 GUI 需要的） */
@@ -611,6 +669,8 @@ export interface OmpApi {
   showItemInFolder(fullPath: string): Promise<void>;
   showSaveDialog(defaultPath?: string): Promise<string | null>;
   listFiles(dirPath: string): Promise<FileEntry[]>;
+  /** 读取本地文件用于应用内预览（HTML/图片/Markdown/文本，上限 8MB） */
+  readFilePreview(filePath: string): Promise<FilePreview>;
   /** 帧订阅：每帧带 __sessionPath 标记属于哪个会话（renderer 按此路由到对应缓冲） */
   onEvent(cb: (frame: OmpFrame & { __sessionPath?: string }) => void): () => void;
   /** 某会话进程 ready */
@@ -737,4 +797,12 @@ export interface OmpApi {
   onRemoteUiResolved?(cb: (payload: { id: string; sessionPath: string }) => void): () => void;
   onRemoteWorkspacesChanged?(cb: (payload: { version: number }) => void): () => void;
   onRemoteSessionsChanged?(cb: () => void): () => void;
+
+  // ---- 本地控制桥管理（仅桌面端可用） ----
+  getLocalApiStatus?(): Promise<LocalApiBridgeStatus>;
+  saveLocalApiConfig?(cfg: LocalApiBridgeConfig): Promise<LocalApiBridgeStatus>;
+  regenerateLocalApiToken?(): Promise<LocalApiBridgeStatus>;
+  getLocalApiToken?(): Promise<string>;
+  onLocalApiChanged?(cb: (status: LocalApiBridgeStatus) => void): () => void;
+  onLocalApiActivity?(cb: (event: LocalApiActivityEvent) => void): () => void;
 }
