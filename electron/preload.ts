@@ -3,7 +3,7 @@
  */
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import { IPC, type OmpApi, type FileEntry, type PickedFile, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type CustomCssConfig, type AutomationsFile, type AutomationTask, type AutomationRun, type WecomBridgeConfig, type WecomBridgeStatus } from '../src/shared/ipc-channels';
+import { IPC, type OmpApi, type FileEntry, type PickedFile, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type CustomCssConfig, type AutomationsFile, type AutomationTask, type AutomationRun, type WecomBridgeConfig, type WecomBridgeStatus, type LocalApiBridgeConfig, type LocalApiBridgeStatus, type LocalApiActivityEvent } from '../src/shared/ipc-channels';
 // 审查 P1 修复：下方 api 签名引用了这三个类型，缺导入会让 typecheck 全程红着
 import type { RpcCommand, OmpFrame, ModelInfo } from '../src/shared/rpc-types';
 import type { RemoteConfig, RemoteStatusSnapshot } from '../src/shared/remote-types';
@@ -34,6 +34,7 @@ const api: OmpApi = {
   getOmpInfo: () => ipcRenderer.invoke(IPC.GetOmpInfo),
   openExternal: (url: string) => ipcRenderer.invoke(IPC.OpenExternal, url),
   openPath: (dirPath: string) => ipcRenderer.invoke(IPC.OpenPath, dirPath),
+  readFilePreview: (filePath: string) => ipcRenderer.invoke(IPC.ReadFilePreview, filePath),
   openInBrowser: (browser, url) => ipcRenderer.invoke(IPC.OpenInBrowser, browser, url),
   copyText: (text: string) => ipcRenderer.invoke(IPC.ClipboardWriteText, text),
   showItemInFolder: (fullPath: string) => ipcRenderer.invoke(IPC.ShowItemInFolder, fullPath),
@@ -86,6 +87,14 @@ const api: OmpApi = {
   saveFeishuConfig: (cfg) => ipcRenderer.invoke(IPC.FeishuSave, cfg),
   testFeishu: (appId, appSecret) => ipcRenderer.invoke(IPC.FeishuTest, appId, appSecret),
   onFeishuChanged: (cb) => subscribe<WecomBridgeStatus>(IPC.FeishuChanged, cb),
+
+  // 本地控制桥（local-api bridge，仅桌面端）
+  getLocalApiStatus: () => ipcRenderer.invoke(IPC.LocalApiGet),
+  saveLocalApiConfig: (cfg: LocalApiBridgeConfig) => ipcRenderer.invoke(IPC.LocalApiSave, cfg),
+  regenerateLocalApiToken: () => ipcRenderer.invoke(IPC.LocalApiRegenerateToken),
+  getLocalApiToken: () => ipcRenderer.invoke(IPC.LocalApiGetToken),
+  onLocalApiChanged: (cb) => subscribe<LocalApiBridgeStatus>(IPC.LocalApiChanged, cb),
+  onLocalApiActivity: (cb) => subscribe<LocalApiActivityEvent>(IPC.LocalApiActivity, cb),
 
   // 自定义标题栏窗口控制（Windows frameless 模式）
   minimizeWindow: () => ipcRenderer.invoke(IPC.WindowMinimize),

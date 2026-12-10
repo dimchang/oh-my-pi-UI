@@ -58,13 +58,13 @@ export const StatusBar: React.FC = () => {
         {statusText}
       </span>
       {currentWorkspace && (
-        <span className="status-item status-workspace" title={currentWorkspace.cwd}>
+        <span className="status-item status-workspace status-item--shrink" title={currentWorkspace.cwd}>
           <Icon name="folder" size={14} />
           {currentWorkspace.displayName}
         </span>
       )}
       {model && (
-        <span className="status-item" title={model.id}>
+        <span className="status-item status-item--shrink" title={model.id}>
           {model.name ?? model.id} · {model.provider}
         </span>
       )}

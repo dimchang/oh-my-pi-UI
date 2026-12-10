@@ -22,6 +22,16 @@ import type { OmpModelDefinition } from './ipc-channels';
 /** omp 支持的档位全集（顺序即强度） */
 export const THINKING_LEVEL_ORDER: ThinkingLevel[] = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
 
+/**
+ * 默认思考档位策略：能「极高」就极高，其次「高」，再次取可用档位里的最强一档。
+ * 用户要求：打开模型时思考默认开启高/极高，而不是关闭或低档。
+ */
+export function pickDefaultLevel(efforts: ThinkingLevel[]): ThinkingLevel {
+  if (efforts.includes('xhigh')) return 'xhigh';
+  if (efforts.includes('high')) return 'high';
+  return efforts[efforts.length - 1] ?? 'high';
+}
+
 export interface ThinkingRepairPlan {
   efforts: ThinkingLevel[];
   defaultLevel: ThinkingLevel;
@@ -47,7 +57,7 @@ export function planThinkingRepair(
   );
   // 上游只说了 supports_reasoning 没给档位：用最常见的低/高两档（workbuddy/混元系实测就是这两档）
   const efforts = declared.length > 0 ? declared : (['low', 'high'] as ThinkingLevel[]);
-  const defaultLevel = efforts.includes('high') ? 'high' : (efforts[efforts.length - 1] ?? 'high');
+  const defaultLevel = pickDefaultLevel(efforts);
   return { efforts, defaultLevel };
 }
 
@@ -123,7 +133,7 @@ export function planProviderThinkingSync(
     const plan =
       planThinkingRepair(meta) ??
       (forced.length > 0
-        ? { efforts: forced, defaultLevel: forced.includes('high') ? 'high' : (forced[forced.length - 1] ?? 'high') }
+        ? { efforts: forced, defaultLevel: pickDefaultLevel(forced) }
         : null);
     if (!plan) continue; // 上游没声明且用户没强制 → 不动（不臆断）
     const idx = models.findIndex((m) => m.id === meta.id);

@@ -93,3 +93,14 @@ OMP_UPGRADE_18.3.2.MD
 
 # ===== Local electron-builder output (hundreds of MB, never commit) =====
 build-out/
+
+# ===== 本地打包输出（release2..releaseN，历史备份目录）=====
+release*/
+
+# ===== 生成物/测试产物（鹈鹕页面等）=====
+pelican-bicycle*.html
+omp-*.html
+
+# ===== 本地智能体记录/脚手架（不上游仓库）=====
+.tiffa/
+PROJECT.md

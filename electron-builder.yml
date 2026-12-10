@@ -10,7 +10,7 @@ win:
   target:
     - target: portable
       arch: [x64]
-  artifactName: ${productName}-${version}-portable.${ext}
+  artifactName: ${productName}-portable.${ext}
 portable:
-  artifactName: ${productName}-${version}-portable.${ext}
+  artifactName: ${productName}-portable.${ext}
 asar: true
