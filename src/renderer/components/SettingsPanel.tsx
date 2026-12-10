@@ -9,17 +9,19 @@ import { SettingsWecom, SettingsFeishu } from './SettingsWecom';
 import { SettingsModelConfig } from './SettingsModelConfig';
 import { SettingsHooks } from './SettingsHooks';
 import { SettingsContext } from './SettingsContext';
+import { SettingsRemote } from './SettingsRemote';
 import type { AppearanceConfig } from '../../shared/ipc-channels';
 import { builtinThemes } from '../themes';
 import { Icon, type IconName } from './Icon';
 
-const TABS: Array<{ key: 'system' | 'agent' | 'wecom' | 'feishu' | 'context' | 'model'; icon: IconName; label: string }> = [
+const TABS: Array<{ key: 'system' | 'agent' | 'wecom' | 'feishu' | 'context' | 'model' | 'remote'; icon: IconName; label: string }> = [
   { key: 'system', icon: 'cog', label: '系统配置' },
   { key: 'context', icon: 'file', label: '全局上下文' },
   { key: 'agent', icon: 'robot', label: '智能体设置' },
   { key: 'wecom', icon: 'send', label: '企微桥' },
   { key: 'feishu', icon: 'send', label: '飞书桥' },
   { key: 'model', icon: 'pkg', label: '模型配置' },
+  { key: 'remote', icon: 'globe', label: '远程访问' },
 ];
 
 const FONT_PRESETS: Array<{ label: string; value: string }> = [
@@ -89,6 +91,7 @@ export const SettingsPanel: React.FC = () => {
             {tab === 'wecom' && <SettingsWecom />}
             {tab === 'feishu' && <SettingsFeishu />}
             {tab === 'model' && <SettingsModelConfig />}
+            {tab === 'remote' && <SettingsRemote />}
           </div>
         </div>
       </div>

@@ -143,6 +143,6 @@ export const rpc = {
 
   // ---- M5: 工作空间 ----
   getWorkspaces: () => window.omp.getWorkspaces(),
-  saveWorkspaces: (file: WorkspacesFile) => window.omp.saveWorkspaces(file),
+  saveWorkspaces: (file: WorkspacesFile, baseVersion?: number) => window.omp.saveWorkspaces(file, baseVersion),
   openDirDialog: (defaultPath?: string) => window.omp.openDirDialog(defaultPath),
 };

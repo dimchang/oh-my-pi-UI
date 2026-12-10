@@ -3,6 +3,13 @@
  */
 
 import type { OmpFrame, RpcCommand, AgentMessage, ReplayMessage, ModelInfo } from './rpc-types';
+import type {
+  RemoteBrowseFsOptions,
+  RemoteBrowseFsResult,
+  RemoteConfig,
+  RemotePairingInfo,
+  RemoteStatusSnapshot,
+} from './remote-types';
 
 export const IPC = {
   // renderer → main (invoke/handle)
@@ -115,6 +122,25 @@ export const IPC = {
   FeishuSave: 'feishu:save', // (cfg: WecomBridgeConfig) => Promise<WecomBridgeStatus> — 保存配置并按需重连
   FeishuTest: 'feishu:test', // (appId, appSecret) => Promise<{ ok, message }> — 立即连一次验证凭证
   FeishuChanged: 'feishu:changed', // (status: WecomBridgeStatus) — main → renderer：连接/绑定状态变化
+
+  // 远程访问（仅桌面端设置页管理，禁止远程通过 /api/invoke 调用）
+  RemoteGetStatus: 'remote:get-status',
+  RemoteSaveConfig: 'remote:save-config',
+  RemoteCreatePairing: 'remote:create-pairing',
+  RemoteRevokeDevice: 'remote:revoke-device',
+  RemoteRevokeAllDevices: 'remote:revoke-all-devices',
+  RemoteRegenerateCert: 'remote:regenerate-cert',
+  RemoteRenewCertSan: 'remote:renew-cert-san',
+  RemoteReloadCustomCert: 'remote:reload-custom-cert',
+  RemoteStatusChanged: 'remote:status-changed',
+
+  // 远程目录/文件浏览（供 RemoteFsModal 替代桌面 dialog.showOpenDialog）
+  RemoteBrowseFs: 'remote:browse-fs',
+
+  // 多端协同推送（main → renderer & WS）
+  RemoteUiResolved: 'remote:ui-resolved',
+  RemoteWorkspacesChanged: 'remote:workspaces-changed',
+  RemoteSessionsChanged: 'remote:sessions-changed',
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];
@@ -369,6 +395,8 @@ export interface WorkspacesLoadResult {
   file: WorkspacesFile;
   /** **任务区**工作区中 cwd 已失效（不存在或非目录）的 cwd 列表（原始大小写，渲染层自行 cwdKey 归一） */
   staleCwds: string[];
+  /** 乐观并发版本号（远程多端协同用） */
+  workspacesVersion?: number;
 }
 
 // ---- 定时任务（automations）----
@@ -516,8 +544,12 @@ export interface OmpProviderConfig {
   baseUrl?: string;
   /** api 协议类型，如 openai-completions / anthropic-messages / google-decisions … */
   api?: string;
-  /** 明文 API Key（omp 官方支持的存储方式，启动时读入内存） */
+  /** 明文 API Key（omp 官方支持的存储方式，启动时读入内存；远程通道读回时恒脱敏不返回） */
   apiKey?: string;
+  /** 远程脱敏视图专用：是否已在磁盘配置了 apiKey（远程编辑留空保留原值） */
+  apiKeyConfigured?: boolean;
+  /** 远程写入专用：显式为 true 时清除原有 apiKey */
+  clearApiKey?: boolean;
   /** 鉴权方式：apiKey（默认）/ none / oauth */
   auth?: 'apiKey' | 'none' | 'oauth';
   /** 自动发现模型：openai-models-list = GET {baseUrl}/models。
@@ -610,7 +642,7 @@ export interface OmpApi {
 
   // M5: 工作空间
   getWorkspaces(): Promise<WorkspacesLoadResult>;
-  saveWorkspaces(file: WorkspacesFile): Promise<void>;
+  saveWorkspaces(file: WorkspacesFile, baseVersion?: number): Promise<{ workspacesVersion: number } | void>;
   openDirDialog(defaultPath?: string): Promise<string | null>;
   /** 弹出文件选择框（多选），返回选中文件的绝对路径 + 名称 + 大小；取消返回 null */
   pickFiles(defaultPath?: string): Promise<PickedFile[] | null>;
@@ -688,4 +720,21 @@ export interface OmpApi {
   savePastedImage(data: ArrayBuffer, ext: string): Promise<PastedImageResult>;
   /** 读取图片文件为 data URL（仅允许 pasted-images/ 或工作区内图片，防本地文件泄露）。失败抛错。 */
   readImageAsDataUrl(filePath: string): Promise<ImageDataUrlResult>;
+
+  // ---- 远程访问管理（仅桌面端可用，远程环境为可选/受限） ----
+  getRemoteStatus?(): Promise<RemoteStatusSnapshot>;
+  saveRemoteConfig?(patch: Partial<RemoteConfig>): Promise<RemoteStatusSnapshot>;
+  createRemotePairing?(): Promise<RemotePairingInfo>;
+  revokeRemoteDevice?(deviceId: string): Promise<RemoteStatusSnapshot>;
+  revokeAllRemoteDevices?(): Promise<RemoteStatusSnapshot>;
+  regenerateRemoteCert?(): Promise<RemoteStatusSnapshot>;
+  renewRemoteCertSan?(): Promise<RemoteStatusSnapshot>;
+  reloadCustomRemoteCert?(): Promise<RemoteStatusSnapshot>;
+  onRemoteStatusChanged?(cb: (status: RemoteStatusSnapshot) => void): () => void;
+
+  // ---- 远程目录浏览与多端协同事件 ----
+  browseRemoteFs?(dirPath?: string, opts?: RemoteBrowseFsOptions): Promise<RemoteBrowseFsResult>;
+  onRemoteUiResolved?(cb: (payload: { id: string; sessionPath: string }) => void): () => void;
+  onRemoteWorkspacesChanged?(cb: (payload: { version: number }) => void): () => void;
+  onRemoteSessionsChanged?(cb: () => void): () => void;
 }

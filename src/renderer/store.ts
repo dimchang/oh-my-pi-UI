@@ -18,6 +18,7 @@ import type {
   TodoItem,
 } from '../shared/rpc-types';
 import type { SessionSummary, Workspace, WorkspacesFile, ApprovalMode, AcquireOptions, AppearanceConfig, HookFileConfig, CustomCssConfig, AutomationTask, SessionTailInfo } from '../shared/ipc-channels';
+import type { RemoteStatusSnapshot } from '../shared/remote-types';
 export type { SessionTailInfo } from '../shared/ipc-channels';
 import type { SkillInfo } from '../shared/ipc-channels';
 import { ompStat, exportDiagLines } from './diagnostics';
@@ -332,9 +333,13 @@ interface AppState {
   /** 配置页是否打开（全屏 overlay） */
   settingsOpen: boolean;
   /** 配置页左侧当前选中标签 */
-  settingsTab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu';
+  settingsTab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'remote';
   setSettingsOpen(v: boolean): void;
-  setSettingsTab(tab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu'): void;
+  setSettingsTab(tab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'remote'): void;
+  /** 远程访问状态（桌面端状态栏徽标 & 设置页共享） */
+  remoteStatus: RemoteStatusSnapshot | null;
+  /** workpaces.json 乐观并发版本号 */
+  workspacesVersion?: number;
   /** 模型启用白名单（key = `${provider}/${modelId}`）。
    *  undefined/空 = 未配置 → ModelPicker 显示全部；非空 = 只显示白名单内的。 */
   enabledModels?: string[];
@@ -980,6 +985,8 @@ export const useApp = create<AppState>((set, get) => ({
   automations: [],
   settingsOpen: false,
   settingsTab: 'model',
+  remoteStatus: null,
+  workspacesVersion: undefined,
   enabledModels: undefined,
   systemPrompt: undefined,
   appearance: undefined,
@@ -1629,9 +1636,33 @@ export const useApp = create<AppState>((set, get) => ({
       };
       // 动态 import 避免循环依赖（rpc-client 也 import store）
       void import('./rpc-client').then(({ rpc }) => {
-        void rpc.saveWorkspaces(file).catch((e) =>
-          get().pushToast(`保存工作空间配置失败：${e instanceof Error ? e.message : String(e)}`, 'error'),
-        );
+        void rpc.saveWorkspaces(file, s.workspacesVersion).then((res) => {
+          if (res && typeof res === 'object' && typeof res.workspacesVersion === 'number') {
+            set({ workspacesVersion: res.workspacesVersion });
+          }
+        }).catch((e) => {
+          const ce = e as { code?: string; latestFile?: WorkspacesFile; workspacesVersion?: number };
+          if (ce?.code === 'WORKSPACES_CONFLICT' && ce.latestFile) {
+            const lf = ce.latestFile;
+            set({
+              workspaces: lf.workspaces,
+              archived: lf.archived ?? [],
+              removedCwds: lf.removedCwds ?? [],
+              currentWorkspaceId: lf.currentId ?? null,
+              systemPrompt: lf.systemPrompt,
+              appearance: lf.appearance,
+              hooks: lf.hooks,
+              inputBehavior: lf.inputBehavior ?? 'guide',
+              intentTracing: lf.intentTracing ?? false,
+              sessionNames: lf.sessionNames ?? {},
+              enabledModels: lf.enabledModels,
+              workspacesVersion: ce.workspacesVersion,
+            });
+            get().pushToast('工作空间配置已被其他客户端修改，已同步最新状态', 'warning');
+            return;
+          }
+          get().pushToast(`保存工作空间配置失败：${e instanceof Error ? e.message : String(e)}`, 'error');
+        });
       });
     }, 120);
   },
@@ -1679,6 +1710,8 @@ export const useApp = create<AppState>((set, get) => ({
     const mode = ws?.approvalMode ?? 'yolo';
     try {
       await window.omp.acquire(sessionPath, cwd, mode, opts);
+      get().setReady(true);
+      get().setProcState(sessionPath, { status: 'online' });
       return true;
     } catch (err) {
       const missingModel = parseModelRestoreError(err);

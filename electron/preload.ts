@@ -6,6 +6,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import { IPC, type OmpApi, type FileEntry, type PickedFile, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type CustomCssConfig, type AutomationsFile, type AutomationTask, type AutomationRun, type WecomBridgeConfig, type WecomBridgeStatus } from '../src/shared/ipc-channels';
 // 审查 P1 修复：下方 api 签名引用了这三个类型，缺导入会让 typecheck 全程红着
 import type { RpcCommand, OmpFrame, ModelInfo } from '../src/shared/rpc-types';
+import type { RemoteConfig, RemoteStatusSnapshot } from '../src/shared/remote-types';
 
 function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
   const listener = (_e: IpcRendererEvent, payload: T) => cb(payload);
@@ -48,7 +49,8 @@ const api: OmpApi = {
 
   // M5: 工作空间
   getWorkspaces: () => ipcRenderer.invoke(IPC.WorkspacesGet),
-  saveWorkspaces: (file: WorkspacesFile) => ipcRenderer.invoke(IPC.WorkspacesSave, file),
+  saveWorkspaces: (file: WorkspacesFile, baseVersion?: number) =>
+    ipcRenderer.invoke(IPC.WorkspacesSave, file, baseVersion),
   openDirDialog: (defaultPath?: string) => ipcRenderer.invoke(IPC.DialogOpenDir, defaultPath),
   pickFiles: (defaultPath?: string) => ipcRenderer.invoke(IPC.DialogOpenFiles, defaultPath),
 
@@ -124,6 +126,25 @@ const api: OmpApi = {
     ipcRenderer.invoke(IPC.SavePastedImage, data, ext),
   readImageAsDataUrl: (filePath: string) =>
     ipcRenderer.invoke(IPC.ReadImageAsDataUrl, filePath),
+
+  // 远程访问管理（仅桌面端）
+  getRemoteStatus: () => ipcRenderer.invoke(IPC.RemoteGetStatus),
+  saveRemoteConfig: (patch: Partial<RemoteConfig>) => ipcRenderer.invoke(IPC.RemoteSaveConfig, patch),
+  createRemotePairing: () => ipcRenderer.invoke(IPC.RemoteCreatePairing),
+  revokeRemoteDevice: (deviceId: string) => ipcRenderer.invoke(IPC.RemoteRevokeDevice, deviceId),
+  revokeAllRemoteDevices: () => ipcRenderer.invoke(IPC.RemoteRevokeAllDevices),
+  regenerateRemoteCert: () => ipcRenderer.invoke(IPC.RemoteRegenerateCert),
+  renewRemoteCertSan: () => ipcRenderer.invoke(IPC.RemoteRenewCertSan),
+  reloadCustomRemoteCert: () => ipcRenderer.invoke(IPC.RemoteReloadCustomCert),
+  onRemoteStatusChanged: (cb: (status: RemoteStatusSnapshot) => void) =>
+    subscribe<RemoteStatusSnapshot>(IPC.RemoteStatusChanged, cb),
+
+  // 多端协同广播
+  onRemoteUiResolved: (cb: (payload: { id: string; sessionPath: string }) => void) =>
+    subscribe<{ id: string; sessionPath: string }>(IPC.RemoteUiResolved, cb),
+  onRemoteWorkspacesChanged: (cb: (payload: { version: number }) => void) =>
+    subscribe<{ version: number }>(IPC.RemoteWorkspacesChanged, cb),
+  onRemoteSessionsChanged: (cb: () => void) => subscribe<void>(IPC.RemoteSessionsChanged, cb),
 };
 
 contextBridge.exposeInMainWorld('omp', api);

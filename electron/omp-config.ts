@@ -107,10 +107,10 @@ export async function writeProvider(id: string, cfg: OmpProviderConfig): Promise
   }
   const file = await resolveModelsFile();
   const doc = await loadDoc(file);
-  // 清理 undefined 字段，避免 YAML 里出现 "key: null"
+  // 清理 undefined 字段，避免 YAML 里出现 "key: null"；同时剔除远程脱敏/控制元字段，不写入 YAML
   const clean: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(cfg)) {
-    if (k === 'extra') continue; // issue 90: extra 单独展开，不作为字面字段写入
+    if (k === 'extra' || k === 'apiKeyConfigured' || k === 'clearApiKey') continue;
     if (v !== undefined && v !== null && v !== '') clean[k] = v;
   }
   // issue 90: 把 extra 里的未知字段展开回顶层，保持对未知配置的透传语义
@@ -123,14 +123,30 @@ export async function writeProvider(id: string, cfg: OmpProviderConfig): Promise
     throw new ModelsConfigError('abort-write', 'models.yml 顶层不是 map，为避免破坏原文件已中止写入');
   }
   // 编辑语义（issue 156）：渲染层编辑模式故意把 apiKey 留空表示「保留原值」。
-  // 整子树 setIn 替换时不回填，会把原有 apiKey 抹掉 → discovery/请求 401 → 该 provider 模型全部「消失」。
-  if (clean.apiKey === undefined && cfg.auth !== 'none') {
+  // 远程编辑额外支持 clearApiKey === true 显式清除已有密钥。
+  if (cfg.clearApiKey === true) {
+    delete clean.apiKey;
+  } else if (clean.apiKey === undefined && cfg.auth !== 'none') {
     // yaml 的 getIn 默认对标量直接返回 JS 值（keepScalar=false），无需取 .value
     const prev = doc.getIn(['providers', id, 'apiKey']);
     if (typeof prev === 'string' && prev) clean.apiKey = prev;
   }
   doc.setIn(['providers', id], doc.createNode(clean));
   await writeDoc(file, doc);
+}
+
+/** 远程通道脱敏投影：剥离明文 apiKey，仅保留 apiKeyConfigured 布尔标记。 */
+export function sanitizeModelsConfigForRemote(cfg: OmpModelsConfig): OmpModelsConfig {
+  const providers: Record<string, OmpProviderConfig> = {};
+  for (const [id, p] of Object.entries(cfg.providers ?? {})) {
+    if (!p || typeof p !== 'object') continue;
+    const { apiKey, ...rest } = p;
+    providers[id] = {
+      ...rest,
+      apiKeyConfigured: typeof apiKey === 'string' && apiKey.length > 0,
+    };
+  }
+  return { providers };
 }
 
 /** 删除一个自定义 provider（issue 86：不做 existsSync 预检，loadDoc 内 catch ENOENT） */

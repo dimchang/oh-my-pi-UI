@@ -17,6 +17,7 @@ export const StatusBar: React.FC = () => {
   const slowModeSupported = useApp((s) => s.slowModeSupported);
   const slowModeEnabled = useApp((s) => s.slowModeEnabled);
   const usageLimit = useApp((s) => s.usageLimit);
+  const remoteStatus = useApp((s) => s.remoteStatus);
   // 直接从 selector 参数 s 中 find，避免在 selector 内调用 get() 破坏响应式订阅
   const currentWorkspace = useApp((s) => s.workspaces.find((w) => w.id === s.currentWorkspaceId) ?? null);
   // 连接三色与文案统一由 store 派生（与输入框旁的 conn-pill 同源，避免判定漂移）
@@ -111,6 +112,16 @@ export const StatusBar: React.FC = () => {
       )}
       {tps !== undefined && Number.isFinite(tps) && tps > 0 && (
         <span className="status-item">{tps.toFixed(1)} tok/s</span>
+      )}
+      {remoteStatus && remoteStatus.onlineCount > 0 && (
+        <button
+          type="button"
+          className="status-pill-btn active"
+          onClick={() => useApp.getState().setState({ settingsOpen: true, settingsTab: 'remote' })}
+          title="查看远程连接设备"
+        >
+          📱 远程已连接 ({remoteStatus.onlineCount})
+        </button>
       )}
     </div>
   );

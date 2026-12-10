@@ -179,7 +179,8 @@ export const ModelPicker: React.FC = () => {
         title={model ? `${model.provider}/${model.id}` : undefined}
         onClick={() => setOpen((o) => !o)}
       >
-        {model?.name ?? model?.id ?? '选择模型'} ▾
+        <span className="picker-label">{model?.name ?? model?.id ?? '选择模型'}</span>
+        <span className="picker-caret">▾</span>
       </button>
       {open && (
         <div className="model-menu">

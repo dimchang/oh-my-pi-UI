@@ -42,7 +42,9 @@ export const PermissionPicker: React.FC<{ onChange: (mode: ApprovalMode) => void
         onClick={() => setOpen((o) => !o)}
         title="权限模式（按工作空间持久化）。切换后：会话空闲则立即重启进程生效；正在生成时先询问。"
       >
-        权限: {current.label.split(' · ')[0] ?? current.label} ▾
+        <span className="perm-prefix">权限: </span>
+        <span className="picker-label">{current.label.split(' · ')[0] ?? current.label}</span>
+        <span className="picker-caret">▾</span>
       </button>
       {open && (
         <div className="model-menu">

@@ -32,6 +32,9 @@ import { JobPanel } from './components/JobPanel';
 import { DiffView } from './components/DiffView';
 import { SettingsPanel } from './components/SettingsPanel';
 import { AutomationPanel } from './components/AutomationPanel';
+import { RemoteFsModal } from './components/RemoteFsModal';
+import { registerBridgeSnapshotHook } from './omp-bridge';
+import { applySnapshotOnlinePaths } from './utils/remote-snapshot';
 import { cwdKey, makeWorkspaceId, basename, pathsEqual } from './utils/path-key';
 import { planWorkspaceReconcile } from './utils/workspace-reconcile';
 import { stripDataUrlPrefix } from './utils/image-data-url';
@@ -266,6 +269,8 @@ export default function App(): React.ReactElement {
   /** 进程 ready 时的模型恢复在途表：发送路径 await 它，避免首条 prompt 用错模型。
    *  正常情况（进程早已 ready）表里没有条目，await 立即返回，无额外延迟。 */
   const pendingModelRestore = useRef<Map<string, Promise<void>>>(new Map());
+  /** 记录每个会话最近一次收到 window.omp.onReady 的时间戳，区分 acquire 复用已在线进程与新 spawn。 */
+  const lastReadyAtRef = useRef<Map<string, number>>(new Map());
   const awaitModelRestore = useCallback((sessionPath: string): Promise<void> => {
     const p = pendingModelRestore.current.get(sessionPath);
     if (!p) return Promise.resolve();
@@ -585,8 +590,11 @@ export default function App(): React.ReactElement {
 
   /** 加载 workspaces 文件并补全"扫盘发现的但 store 里没有"的工作空间。 */
   const loadAndReconcileWorkspaces = useCallback((): void => {
-    void window.omp.getWorkspaces().then(({ file, staleCwds }) => {
+    void window.omp.getWorkspaces().then(({ file, staleCwds, workspacesVersion }) => {
       useApp.getState().setWorkspacesFile(file);
+      if (typeof workspacesVersion === 'number') {
+        useApp.getState().setState({ workspacesVersion });
+      }
       // 恢复上次的外观配置（主题预设 / 背景色 / 字体 / 字号 / 配色模式）
       applyAppearance(useApp.getState().appearance);
       const st = useApp.getState();
@@ -708,6 +716,7 @@ export default function App(): React.ReactElement {
     });
 
     const offReady = window.omp.onReady((sessionPath: string) => {
+      lastReadyAtRef.current.set(sessionPath, Date.now());
       // 首次任意进程 ready → 解除"正在连接"遮罩
       useApp.getState().setReady(true);
       useApp.getState().setOmpExited(null);
@@ -1477,8 +1486,9 @@ export default function App(): React.ReactElement {
       const st = useApp.getState();
       const cwd = st.currentWorkspace()?.cwd;
       if (!cwd) {
-        // 无可用工作区（首次启动 / 全部目录失效 / 被清空）：明确引导，绝不静默卡死。
+        // 无可用工作区（首次启动 / 全部目录失效 / 被清空）：解除遮罩并明确引导，避免挡住侧栏操作。
         // 目录失效的 currentId 已由 loadAndReconcileWorkspaces 预切回退；这里只兜"一个可用都没有"。
+        st.setReady(true);
         pushToast('还没有可用的工作区，请点击侧栏「打开文件夹」选择一个目录', 'info');
         return;
       }
@@ -1495,19 +1505,32 @@ export default function App(): React.ReactElement {
         // 失败只 toast，不级联换工作区重试 —— 对有效 cwd 的失败大概率是 omp 瞬时问题
         // （二进制缺失/端口占用），盲目换工作区会在错误目录偷偷新建会话。
         const approvalMode = st.currentWorkspace()?.approvalMode ?? 'yolo';
-        void rpc.acquire(newest.path, cwd, approvalMode).catch((e) => {
-          const msg = e instanceof Error ? e.message : String(e);
-          // spawn 中途被主动释放/重载（pool evict 中止 spawn）属预期，不报错
-          if (/spawn aborted/.test(msg)) return;
-          pushToast(`拉起会话失败：${msg}`, 'error');
-        });
+        const acquireStartedAt = Date.now();
+        void rpc.acquire(newest.path, cwd, approvalMode)
+          .then(() => {
+            const stNow = useApp.getState();
+            stNow.setReady(true);
+            stNow.setOmpExited(null);
+            stNow.setProcState(newest.path, { status: 'online' });
+            const readyFired = (lastReadyAtRef.current.get(newest.path) ?? 0) >= acquireStartedAt;
+            if (!readyFired && stNow.currentSessionPath === newest.path) {
+              void refreshState(newest.path);
+              refreshCommands(newest.path);
+            }
+          })
+          .catch((e) => {
+            const msg = e instanceof Error ? e.message : String(e);
+            // spawn 中途被主动释放/重载（pool evict 中止 spawn）属预期，不报错
+            if (/spawn aborted/.test(msg)) return;
+            pushToast(`拉起会话失败：${msg}`, 'error');
+          });
       } else {
         // 当前工作空间没有任何会话（例如用户手动清空了 .omp/agent/sessions）：
         // 必须新建一个会话并拉起进程，否则 ready 永远不会变 true，UI 会卡死。
         void onNewSession(cwd);
       }
     });
-  }, [workspacesLoaded, refreshSessions, pushToast, onNewSession]);
+  }, [workspacesLoaded, refreshSessions, pushToast, onNewSession, refreshState, refreshCommands]);
 
   /** 丢弃「新建后从未提交过消息」的会话（2026-10-25 起 key 可能是真实 sessionFile，
    *  不再只是 `__new_` 占位）：用户新建会话、没发消息就走了。
@@ -1715,6 +1738,64 @@ export default function App(): React.ReactElement {
       .then((f) => useApp.getState().setAutomations(f.tasks))
       .catch(() => undefined);
   }, []);
+
+  // 远程多端协同订阅 + 桌面端远程服务状态订阅 + 快照有序对账钩子
+  useEffect(() => {
+    void window.omp.getRemoteStatus?.()
+      .then((snap) => useApp.getState().setState({ remoteStatus: snap }))
+      .catch(() => undefined);
+
+    const offRemoteStatus = window.omp.onRemoteStatusChanged?.((snap) => {
+      useApp.getState().setState({ remoteStatus: snap });
+    });
+    const offUiResolved = window.omp.onRemoteUiResolved?.(({ id }) => {
+      useApp.getState().dequeueUi(id);
+    });
+    const offWsChanged = window.omp.onRemoteWorkspacesChanged?.(() => {
+      void loadAndReconcileWorkspaces();
+    });
+    const offSessChanged = window.omp.onRemoteSessionsChanged?.(() => {
+      void refreshSessions();
+    });
+    const offBridgeSync = registerBridgeSnapshotHook({
+      onApplySnapshot: (snap) => {
+        const st = useApp.getState();
+        const pendingList = Array.isArray(snap.pendingUiRequests) ? snap.pendingUiRequests : [];
+        const pendingIds = new Set(pendingList.map((x) => x.id));
+        for (const q of st.uiQueue) {
+          if (!pendingIds.has(q.id)) st.dequeueUi(q.id);
+        }
+        for (const item of pendingList) {
+          const req = item.frame as Parameters<typeof handleUiRequest>[0];
+          if (req && typeof req.id === 'string') {
+            handleUiRequest({ ...req, __sessionPath: item.sessionPath }, useApp.getState(), pushToast);
+          }
+        }
+        const { currentOnline } = applySnapshotOnlinePaths(snap);
+        if (typeof snap.workspacesVersion === 'number' && snap.workspacesVersion !== st.workspacesVersion) {
+          void loadAndReconcileWorkspaces();
+        }
+        const curPath = useApp.getState().currentSessionPath;
+        if (currentOnline && curPath) {
+          void refreshState(curPath);
+          refreshCommands(curPath);
+        }
+      },
+      onServerReboot: () => {
+        applySnapshotOnlinePaths({ onlinePaths: [] });
+        useApp.getState().setState({ uiQueue: [] });
+        void loadAndReconcileWorkspaces();
+        void refreshSessions();
+      },
+    });
+    return () => {
+      offRemoteStatus?.();
+      offUiResolved?.();
+      offWsChanged?.();
+      offSessChanged?.();
+      offBridgeSync();
+    };
+  }, [loadAndReconcileWorkspaces, refreshSessions, refreshState, refreshCommands, pushToast]);
 
   const onSelectSession = useCallback((s: SessionSummary) => {
     useApp.getState().setMainView('chat');
@@ -2041,65 +2122,211 @@ export default function App(): React.ReactElement {
     (s) => s.sessionNames[s.currentSessionPath ?? ''] ?? s.sessions.find((x) => x.path === s.currentSessionPath)?.title ?? null,
   );
 
-  const showTitleBar = IS_WIN32;
+  const showTitleBar = window.omp?.platform === 'win32';
   /** 「正在连接 omp…」遮罩是否已被用户关闭 */
   const [connectOverlayDismissed, setConnectOverlayDismissed] = useState(false);
+  /** 移动端左抽屉（工作空间 + 会话列表）开关 */
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  /** 移动端顶栏右上角「更多」菜单开关 */
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const mobileMoreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!mobileMoreOpen) return;
+    const onDocDown = (e: MouseEvent) => {
+      if (mobileMoreRef.current && !mobileMoreRef.current.contains(e.target as Node)) {
+        setMobileMoreOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onDocDown);
+    return () => document.removeEventListener('mousedown', onDocDown);
+  }, [mobileMoreOpen]);
+
+  // Android 物理返回键唯一真相源：按 更多菜单 -> 顶层弹窗 -> 左侧抽屉 -> 右侧面板 顺序逐层关闭
+  useEffect(() => {
+    window.__ompOnBackPressed = () => {
+      if (mobileMoreOpen) {
+        setMobileMoreOpen(false);
+        return true;
+      }
+      const st = useApp.getState();
+      if (pendingModeRestart) {
+        setPendingModeRestart(null);
+        return true;
+      }
+      if (renameSessionTarget) {
+        setRenameSessionTarget(null);
+        setRenameSessionValue('');
+        return true;
+      }
+      if (st.settingsOpen) {
+        st.setSettingsOpen(false);
+        return true;
+      }
+      if (st.modelRestorePrompt) {
+        st.setModelRestorePrompt(null);
+        return true;
+      }
+      if (st.uiQueue.length > 0) {
+        return false; // 审批弹窗需要明确选择或取消，不静默返回关闭
+      }
+      if (mobileDrawerOpen) {
+        setMobileDrawerOpen(false);
+        return true;
+      }
+      if (st.rightPanel !== 'off') {
+        st.setState({ rightPanel: 'off' });
+        return true;
+      }
+      if (st.mainView !== 'chat') {
+        st.setMainView('chat');
+        return true;
+      }
+      return false;
+    };
+    return () => {
+      delete window.__ompOnBackPressed;
+    };
+  }, [mobileMoreOpen, mobileDrawerOpen, pendingModeRestart, renameSessionTarget]);
+
+  const handleSelectSessionWrapped = useCallback((s: SessionSummary) => {
+    setMobileDrawerOpen(false);
+    onSelectSession(s);
+  }, [onSelectSession]);
 
   return (
     <div className={`app ${showTitleBar ? 'custom-titlebar' : ''}`}>
       {showTitleBar && <TitleBar />}
       <div className="app-body">
-        <WorkspaceList
-          allSessions={sessions}
-          currentSessionPath={currentSessionPath}
-          onSelectWorkspace={onSelectWorkspace}
-          onAddWorkspace={onAddWorkspace}
-          onRenameWorkspace={onRenameWorkspace}
-          onArchiveWorkspace={onArchiveWorkspace}
-          onRestoreWorkspace={onRestoreWorkspace}
-          onDeleteArchivedWorkspace={onDeleteArchivedWorkspace}
-          onToggleCollapsed={onToggleCollapsed}
-          onSelectSession={onSelectSession}
-          onRenameSession={onRenameSession}
-          onBranchSession={onBranchSession}
-          onExportSession={onExportSession}
-          onDeleteSession={onDeleteSession}
-          onCopySessionId={onCopySessionId}
-          onOpenSessionDir={onOpenSessionDir}
-          onNewSession={onNewSession}
-        />
+        {mobileDrawerOpen && (
+          <div className="mobile-drawer-backdrop" onClick={() => setMobileDrawerOpen(false)} />
+        )}
+        <div className={`sidebar-drawer ${mobileDrawerOpen ? 'open' : ''}`}>
+          <WorkspaceList
+            allSessions={sessions}
+            currentSessionPath={currentSessionPath}
+            onSelectWorkspace={(w) => { onSelectWorkspace(w); setMobileDrawerOpen(false); }}
+            onAddWorkspace={onAddWorkspace}
+            onRenameWorkspace={onRenameWorkspace}
+            onArchiveWorkspace={onArchiveWorkspace}
+            onRestoreWorkspace={onRestoreWorkspace}
+            onDeleteArchivedWorkspace={onDeleteArchivedWorkspace}
+            onToggleCollapsed={onToggleCollapsed}
+            onSelectSession={handleSelectSessionWrapped}
+            onRenameSession={onRenameSession}
+            onBranchSession={onBranchSession}
+            onExportSession={onExportSession}
+            onDeleteSession={onDeleteSession}
+            onCopySessionId={onCopySessionId}
+            onOpenSessionDir={onOpenSessionDir}
+            onNewSession={(cwd) => { onNewSession(cwd); setMobileDrawerOpen(false); }}
+          />
+        </div>
         <div className="main">
         <div className="topbar">
-          <span className="topbar-title">{currentSessionTitle ?? ''}</span>
+          <button
+            type="button"
+            className="icon-btn mobile-menu-btn"
+            onClick={() => setMobileDrawerOpen((v) => !v)}
+            title="工作空间与会话"
+          >
+            ☰
+          </button>
+          <span className="topbar-title" title={currentSessionTitle ?? undefined}>{currentSessionTitle ?? ''}</span>
           <div className="topbar-actions">
             <button
-              className={`icon-btn ${rightPanel === 'files' ? 'active' : ''}`}
+              className={`icon-btn desktop-panel-btn ${rightPanel === 'files' ? 'active' : ''}`}
               onClick={() => togglePanel('files')}
               title="文件树"
             >
               <Icon name="folder" size={16} />
             </button>
             <button
-              className={`icon-btn ${rightPanel === 'todo' ? 'active' : ''}`}
+              className={`icon-btn desktop-panel-btn ${rightPanel === 'todo' ? 'active' : ''}`}
               onClick={() => togglePanel('todo')}
               title="Todo 列表"
             >
               <Icon name="todo" size={16} />
             </button>
             <button
-              className={`icon-btn ${rightPanel === 'diff' ? 'active' : ''}`}
+              className={`icon-btn desktop-panel-btn ${rightPanel === 'diff' ? 'active' : ''}`}
               onClick={() => togglePanel('diff')}
               title="Diff 视图"
             >
               <Icon name="diff" size={16} />
             </button>
             <button
-              className={`icon-btn ${rightPanel === 'jobs' ? 'active' : ''}`}
+              className={`icon-btn desktop-panel-btn ${rightPanel === 'jobs' ? 'active' : ''}`}
               onClick={() => togglePanel('jobs')}
               title="子智能体"
             >
               <Icon name="robot" size={16} />
             </button>
+            <div className="mobile-more-wrap" ref={mobileMoreRef}>
+              <button
+                type="button"
+                className={`icon-btn mobile-more-btn ${rightPanel !== 'off' ? 'active' : ''}`}
+                onClick={() => setMobileMoreOpen((v) => !v)}
+                title="更多"
+                aria-expanded={mobileMoreOpen}
+              >
+                <Icon name="more" size={18} />
+              </button>
+              {mobileMoreOpen && (
+                <div className="mobile-more-menu" role="menu">
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`mobile-more-item ${rightPanel === 'files' ? 'active' : ''}`}
+                    onClick={() => { setMobileMoreOpen(false); togglePanel('files'); }}
+                  >
+                    <Icon name="folder" size={15} />
+                    <span>文件树</span>
+                    {rightPanel === 'files' && <span className="mobile-more-dot" />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`mobile-more-item ${rightPanel === 'todo' ? 'active' : ''}`}
+                    onClick={() => { setMobileMoreOpen(false); togglePanel('todo'); }}
+                  >
+                    <Icon name="todo" size={15} />
+                    <span>Todo 列表</span>
+                    {rightPanel === 'todo' && <span className="mobile-more-dot" />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`mobile-more-item ${rightPanel === 'diff' ? 'active' : ''}`}
+                    onClick={() => { setMobileMoreOpen(false); togglePanel('diff'); }}
+                  >
+                    <Icon name="diff" size={15} />
+                    <span>Diff 视图</span>
+                    {rightPanel === 'diff' && <span className="mobile-more-dot" />}
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`mobile-more-item ${rightPanel === 'jobs' ? 'active' : ''}`}
+                    onClick={() => { setMobileMoreOpen(false); togglePanel('jobs'); }}
+                  >
+                    <Icon name="robot" size={15} />
+                    <span>子智能体</span>
+                    {rightPanel === 'jobs' && <span className="mobile-more-dot" />}
+                  </button>
+                  <div className="mobile-more-sep" />
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className="mobile-more-item"
+                    onClick={() => { setMobileMoreOpen(false); useApp.getState().setSettingsOpen(true); }}
+                  >
+                    <Icon name="cog" size={15} />
+                    <span>设置</span>
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
         </div>
         {mainView === 'skills' ? (
@@ -2125,6 +2352,21 @@ export default function App(): React.ReactElement {
       {/* 右栏面板 */}
       {rightPanel !== 'off' && (
         <div className="right-panel">
+          <div className="mobile-panel-bar">
+            <span>
+              {rightPanel === 'files' ? '文件树'
+                : rightPanel === 'todo' ? 'Todo 列表'
+                : rightPanel === 'diff' ? 'Diff 视图'
+                : '子智能体'}
+            </span>
+            <button
+              type="button"
+              className="btn btn-ghost"
+              onClick={() => useApp.getState().setState({ rightPanel: 'off' })}
+            >
+              完成
+            </button>
+          </div>
           {rightPanel === 'files' && (() => {
             const wd = getWorkDir();
             // 无 workspace / 取不到 cwd 时避免 listFiles('')，改为提示
@@ -2138,6 +2380,7 @@ export default function App(): React.ReactElement {
       </div>
 
       <SettingsPanel />
+      <RemoteFsModal />
 
       {currentUi && (
         <PermissionModal
@@ -2278,8 +2521,7 @@ export default function App(): React.ReactElement {
   );
 }
 
-/** 是否 Windows（模块级常量，避免每次 render 都访问 window.omp.platform）。 */
-const IS_WIN32 = window.omp?.platform === 'win32';
+// 动态平台检测已改为组件内读取 window.omp?.platform === 'win32'
 
 /** 权限模式的展示名（toast / 确认框 / 选择器共用同一套措辞）。 */
 function approvalModeLabel(mode: ApprovalMode): string {

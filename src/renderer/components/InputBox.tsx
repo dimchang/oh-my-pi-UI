@@ -360,13 +360,18 @@ export const InputBox: React.FC<{
   //   排队 (queue) = follow_up：等当前 agent turn 跑完再处理，不打断当前 tool/t
   // 有附件也算有输入（即使正文为空也能发送）
   const hasInput = draft.trim() !== '' || attachments.length > 0;
+  const isMobile = typeof window !== 'undefined' && (window.omp?.platform === 'android-web' || window.omp?.platform === 'mobile-web');
   const placeholder = !ready
     ? '正在连接 omp…'
-    : isStreaming
-      ? (inputBehavior === 'guide'
-          ? '正在生成…Enter 引导（mid-run：当前 tool 完成后立即按新方向继续），Shift+Enter 排队'
-          : '正在生成…Enter 排队（等当前轮跑完再处理），Shift+Enter 引导')
-      : '给 MyPi 派个任务…（/ 打开命令，Esc 中止）';
+    : isMobile
+      ? (isStreaming
+          ? (inputBehavior === 'guide' ? '正在生成…发送可引导' : '正在生成…发送将排队')
+          : '给 MyPi 发消息，或输入 / 命令…')
+      : isStreaming
+        ? (inputBehavior === 'guide'
+            ? '正在生成…Enter 引导（mid-run：当前 tool 完成后立即按新方向继续），Shift+Enter 排队'
+            : '正在生成…Enter 排队（等当前轮跑完再处理），Shift+Enter 引导')
+        : '给 MyPi 派个任务…（/ 打开命令，Esc 中止）';
 
   const queuedSteering = queued?.steering ?? [];
   const queuedFollowUp = queued?.followUp ?? [];

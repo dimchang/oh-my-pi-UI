@@ -163,6 +163,7 @@ export const AddModelModal: React.FC<Props> = ({
   const [baseUrl, setBaseUrl] = useState('');
   const [api, setApi] = useState('openai-completions');
   const [apiKey, setApiKey] = useState('');
+  const [clearApiKey, setClearApiKey] = useState(false);
   const [showKey, setShowKey] = useState(false);
   const [manualIds, setManualIds] = useState('');
   const [busy, setBusy] = useState('');
@@ -214,6 +215,7 @@ export const AddModelModal: React.FC<Props> = ({
     const LEGACY_API: Record<string, string> = { openrouter: 'openai-completions' };
     setApi(LEGACY_API[cfg.api ?? ''] ?? cfg.api ?? fallbackApi);
     setApiKey(''); // 安全：永远不预填明文 key（让用户主动输入新值覆盖或留空保留）
+    setClearApiKey(false);
     setManualIds((cfg.models ?? []).map((m) => m.id).join(', '));
     setShowKey(false);
     setError('');
@@ -284,8 +286,13 @@ export const AddModelModal: React.FC<Props> = ({
     else delete cfg.name;
     // apiKey：填新值 = 覆盖；编辑模式留空 = 保留原值（prev.apiKey 已随 spread 带入，
     // writeProvider 另有回填兜底）；添加模式留空且非免 Key 类型 = 显式 auth=none
-    if (apiKey.trim()) {
+    if (clearApiKey && !apiKey.trim()) {
+      delete cfg.apiKey;
+      delete cfg.apiKeyConfigured;
+      cfg.clearApiKey = true;
+    } else if (apiKey.trim()) {
       cfg.apiKey = apiKey.trim();
+      delete cfg.clearApiKey;
       // 旧配置是 auth=none（无 Key）时填了新 Key：必须去掉 none，否则 omp 不会带上这个 Key
       if (cfg.auth === 'none') delete cfg.auth;
     } else if (!NO_KEY_NEEDED.has(api) && !isEditMode) {
@@ -312,7 +319,7 @@ export const AddModelModal: React.FC<Props> = ({
       delete cfg.discovery; // 与旧行为一致：手填 ID 时不保留 discovery
     }
     return cfg;
-  }, [baseUrl, api, name, apiKey, parsedManualIds, isEditMode, existingConfig]);
+  }, [baseUrl, api, name, apiKey, clearApiKey, parsedManualIds, isEditMode, existingConfig]);
 
   /** 写 models.yml + 重载当前会话进程。
    *  omp 的 ModelRegistry 只在进程启动时加载 models.yml，已在线进程看不到新 provider，
@@ -686,13 +693,18 @@ export const AddModelModal: React.FC<Props> = ({
                       type={showKey ? 'text' : 'password'}
                       placeholder={
                         isEditMode
-                          ? '留空保留原 Key；填入新值将覆盖（明文存于 models.yml）'
+                          ? existingConfig?.apiKeyConfigured || existingConfig?.apiKey
+                            ? '已配置密钥（留空保留原值；填入新值将覆盖）'
+                            : '留空保留原 Key；填入新值将覆盖（明文存于 models.yml）'
                           : selectedPreset !== 'custom'
                             ? `输入 ${(selectedPreset as ProviderPreset).name} API Key（明文存于 models.yml）`
                             : '输入 API Key（明文存于 ~/.omp/agent/models.yml）'
                       }
                       value={apiKey}
-                      onChange={(e) => setApiKey(e.target.value)}
+                      onChange={(e) => {
+                        setApiKey(e.target.value);
+                        if (e.target.value.trim()) setClearApiKey(false);
+                      }}
                     />
                     <button
                       className="btn btn-sm form-eye"
@@ -703,8 +715,21 @@ export const AddModelModal: React.FC<Props> = ({
                       {showKey ? '🙈' : '👁'}
                     </button>
                   </div>
-                  {isEditMode && existingConfig?.apiKey && (
-                    <span className="form-hint">当前已配置（明文未显示）</span>
+                  {isEditMode && (existingConfig?.apiKeyConfigured || existingConfig?.apiKey) && (
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginTop: 4 }}>
+                      <span className="form-hint">当前已配置（明文未显示）</span>
+                      <label className="remote-check">
+                        <input
+                          type="checkbox"
+                          checked={clearApiKey}
+                          onChange={(e) => {
+                            setClearApiKey(e.target.checked);
+                            if (e.target.checked) setApiKey('');
+                          }}
+                        />
+                        <span className="form-hint">清除已有密钥</span>
+                      </label>
+                    </div>
                   )}
                   {!isEditMode && selectedPreset !== 'custom' && (selectedPreset as ProviderPreset).hint && (
                     <span className="form-hint">格式提示：{(selectedPreset as ProviderPreset).hint}</span>
