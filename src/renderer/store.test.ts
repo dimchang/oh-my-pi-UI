@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { useApp, connTone, connDetail, sessionDotStatus, shouldHealStuckStreaming, shouldHealFromDisk, shouldClearStaleRetry, resolveDesiredSessionModel, RETRY_WORK_FRAME_TYPES, RETRY_STALE_MS, hexToHslTriplet } from './store';
+import { useApp, connTone, connDetail, sessionDotStatus, shouldHealStuckStreaming, shouldHealFromDisk, shouldClearStaleRetry, resolveDesiredSessionModel, RETRY_WORK_FRAME_TYPES, RETRY_STALE_MS, hexToHslTriplet, isAuthoritativeIdleEmptyQueue, nextIdleEchoSweep } from './store';
 import type { ToolPart } from './store';
 
 const SP = 'D:/proj';
@@ -1041,7 +1041,7 @@ describe('loadSessionMessages', () => {
         saveWorkspaces: () => Promise.resolve(),
       },
     };
-    useApp.setState({ currentSessionPath: A, messages: [], sessionsMap: {}, procStateMap: {} });
+    useApp.setState({ currentSessionPath: A, messages: [], sessionsMap: {}, hydratedSessions: {}, procStateMap: {} });
   });
   afterEach(() => {
     g.window = prevWindow;
@@ -1070,6 +1070,36 @@ describe('loadSessionMessages', () => {
     first([{ role: 'user', content: [{ type: 'text', text: 'old' }] }]);
     await new Promise((r) => setTimeout(r, 20));
     expect(useApp.getState().messages).toHaveLength(2);
+  });
+
+  it('存在未回显 awaitingEcho 乐观气泡时，即使未收到帧且非流式也不得被磁盘快照覆盖', async () => {
+    useApp.getState().loadSessionMessages(A);
+    await vi.waitFor(() => expect(resolvers.has(A)).toBe(true));
+    // 读盘期间用户刚刚本地发送一条消息（appendUserMessage 不推进 lastFrameAt、isStreaming 仍为 false）
+    useApp.getState().appendUserMessage('待发送', { attachments: [{ path: 'D:/a.ts', name: 'a.ts', kind: 'file' }] }, A);
+    resolvers.get(A)!([{ role: 'user', content: [{ type: 'text', text: '历史消息' }] }]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(useApp.getState().sessionsMap[A]?.map((m) => m.parts[0])).toEqual([{ kind: 'text', text: '待发送' }]);
+    expect(useApp.getState().sessionsMap[A]?.[0]?.attachments).toHaveLength(1);
+    expect(useApp.getState().hydratedSessions[A]).toBeUndefined();
+  });
+
+  it('内存 buffer 长于未 flush 的磁盘快照时，单调守卫跳过覆盖且不置 hydratedSessions', async () => {
+    useApp.setState({
+      sessionsMap: {
+        [A]: [
+          { id: '1', role: 'user', parts: [{ kind: 'text', text: '问1' }] },
+          { id: '2', role: 'assistant', parts: [{ kind: 'text', text: '答1' }] },
+        ],
+      },
+      hydratedSessions: {},
+    });
+    useApp.getState().loadSessionMessages(A);
+    await vi.waitFor(() => expect(resolvers.has(A)).toBe(true));
+    resolvers.get(A)!([{ role: 'user', content: [{ type: 'text', text: '旧磁盘一条' }] }]);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(useApp.getState().sessionsMap[A]).toHaveLength(2);
+    expect(useApp.getState().hydratedSessions[A]).toBeUndefined();
   });
 });
 
@@ -1187,5 +1217,353 @@ describe('OMP 19.1.1 适配事件与工具函数', () => {
       status: 'completed',
       durationMs: 1200,
     });
+  });
+});
+
+describe('远程/外部 user 消息回显实时显示与去重', () => {
+  beforeEach(() => {
+    useApp.setState({
+      currentSessionPath: SP,
+      messages: [],
+      sessionsMap: {},
+      hydratedSessions: {},
+      procStateMap: {},
+    });
+  });
+
+  const rolesAndTexts = () =>
+    useApp.getState().messages.map((m) => ({
+      role: m.role,
+      text: m.parts.map((p) => ('text' in p ? p.text : '')).join(''),
+      steered: Boolean(m.steered),
+      queued: Boolean(m.queued),
+    }));
+
+  it('远程端发送消息无 appendUserMessage 时，message_start(user) 应实时渲染用户气泡', () => {
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '你好' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '你好' }] } });
+    ev({ type: 'message_start', message: { role: 'assistant', content: [] } });
+    ev({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: '你好，我在。' }] } });
+
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '你好', steered: false, queued: false },
+      { role: 'assistant', text: '你好，我在。', steered: false, queued: false },
+    ]);
+  });
+
+  it('连续多次从远程发送完全相同的文本（如三次「你好」）不得被去重吞掉', () => {
+    for (let i = 0; i < 3; i++) {
+      ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '你好' }] } });
+      ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '你好' }] } });
+      ev({ type: 'message_start', message: { role: 'assistant', content: [] } });
+      ev({ type: 'message_end', message: { role: 'assistant', stopReason: 'stop', content: [{ type: 'text', text: `回复${i + 1}` }] } });
+    }
+
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '你好', steered: false, queued: false },
+      { role: 'assistant', text: '回复1', steered: false, queued: false },
+      { role: 'user', text: '你好', steered: false, queued: false },
+      { role: 'assistant', text: '回复2', steered: false, queued: false },
+      { role: 'user', text: '你好', steered: false, queued: false },
+      { role: 'assistant', text: '回复3', steered: false, queued: false },
+    ]);
+  });
+
+  it('本地乐观插入消耗一次 awaitingEcho 不重复，随后远端再发同文本仍正常显示', () => {
+    useApp.getState().appendUserMessage('继续', undefined, SP);
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '继续', steered: false, queued: false },
+    ]);
+
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '继续', steered: false, queued: false },
+      { role: 'user', text: '继续', steered: false, queued: false },
+    ]);
+  });
+
+  it('本地排队 B 与引导 C 乱序收到 message_start/message_end 时各自消费 awaitingEcho 且保留标记', () => {
+    useApp.getState().appendUserMessage('B', { queued: true }, SP);
+    useApp.getState().appendUserMessage('C', { steered: true }, SP);
+
+    ev({ type: 'message_start', message: { role: 'user', steering: true, content: [{ type: 'text', text: 'C' }] } });
+    ev({ type: 'message_end', message: { role: 'user', steering: true, content: [{ type: 'text', text: 'C' }] } });
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: 'B' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: 'B' }] } });
+
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: 'B', steered: false, queued: true },
+      { role: 'user', text: 'C', steered: true, queued: false },
+    ]);
+  });
+
+  it('远程端 steering 消息插入时保留 steered 标记', () => {
+    ev({ type: 'message_start', message: { role: 'user', steering: true, content: [{ type: 'text', text: '改方向' }] } });
+    ev({ type: 'message_end', message: { role: 'user', steering: true, content: [{ type: 'text', text: '改方向' }] } });
+
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '改方向', steered: true, queued: false },
+    ]);
+  });
+
+  it('resetChat 会标记当前会话已完成水合', () => {
+    useApp.getState().resetChat();
+    expect(useApp.getState().hydratedSessions[SP]).toBe(true);
+  });
+
+  it('P1：空文本 + 非图片附件在 message_start/message_end 回显时不会生成重复气泡且保留 attachments', () => {
+    useApp.getState().appendUserMessage('', {
+      attachments: [{ path: 'D:/a.ts', name: 'a.ts', kind: 'file' }],
+    }, SP);
+    const attachedText = 'Attached files (absolute paths, read them as needed):\n- D:/a.ts';
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: attachedText }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: attachedText }] } });
+
+    const msgs = useApp.getState().messages;
+    expect(msgs).toHaveLength(1);
+    expect(msgs[0]?.attachments).toEqual([{ path: 'D:/a.ts', name: 'a.ts', kind: 'file' }]);
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: attachedText, steered: false, queued: false },
+    ]);
+  });
+
+  it('P3：两条同文本本地气泡排队/连续发送时，message_end 按 FIFO 对齐 echoPendingEnd 不错位改写', () => {
+    useApp.getState().appendUserMessage('继续', {
+      attachments: [{ path: 'D:/a.ts', name: 'a.ts', kind: 'file' }],
+    }, SP);
+    useApp.getState().appendUserMessage('继续', undefined, SP);
+
+    const firstEcho = '继续\n\nAttached files (absolute paths, read them as needed):\n- D:/a.ts';
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: firstEcho }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: firstEcho }] } });
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: firstEcho, steered: false, queued: false },
+      { role: 'user', text: '继续', steered: false, queued: false },
+    ]);
+  });
+
+  it('P3：远程纯图片消息渲染可读占位而不插入空气泡，空 content 则忽略', () => {
+    ev({
+      type: 'message_start',
+      message: { role: 'user', content: [{ type: 'image', data: 'abc', mimeType: 'image/png' }] },
+    });
+    ev({
+      type: 'message_end',
+      message: { role: 'user', content: [{ type: 'image', data: 'abc', mimeType: 'image/png' }] },
+    });
+    ev({
+      type: 'message_start',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'image', data: 'a', mimeType: 'image/png' },
+          { type: 'image', data: 'b', mimeType: 'image/png' },
+        ],
+      },
+    });
+    ev({
+      type: 'message_end',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'image', data: 'a', mimeType: 'image/png' },
+          { type: 'image', data: 'b', mimeType: 'image/png' },
+        ],
+      },
+    });
+    ev({ type: 'message_start', message: { role: 'user', content: [] } });
+
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '[图片]', steered: false, queued: false },
+      { role: 'user', text: '[2 张图片]', steered: false, queued: false },
+    ]);
+  });
+
+  it('removePendingUserMessage 仅回滚未回显气泡并同步 sessionsMap 与 messages，解除同文本吞并', () => {
+    const idEchoed = useApp.getState().appendUserMessage('第一条', undefined, SP);
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '第一条' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '第一条' }] } });
+
+    const idFailed = useApp.getState().appendUserMessage('失败重试', undefined, SP);
+    expect(useApp.getState().messages).toHaveLength(2);
+    expect(useApp.getState().sessionsMap[SP]).toHaveLength(2);
+
+    // 对已回显气泡调用 removePendingUserMessage 应无操作
+    useApp.getState().removePendingUserMessage(SP, idEchoed);
+    expect(useApp.getState().messages).toHaveLength(2);
+
+    // 回滚未回显气泡：同步从 messages 与 sessionsMap 移除
+    useApp.getState().removePendingUserMessage(SP, idFailed);
+    expect(useApp.getState().messages).toHaveLength(1);
+    expect(useApp.getState().sessionsMap[SP]).toHaveLength(1);
+
+    // 之后远端发来同文本消息，不会被已回滚的僵尸气泡吞掉
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '失败重试' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '失败重试' }] } });
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '第一条', steered: false, queued: false },
+      { role: 'user', text: '失败重试', steered: false, queued: false },
+    ]);
+  });
+
+  it('clearUserMessageAwaitingEcho（如 /stats agentInvoked=false）保留气泡、清标记且不吞远端同文本', () => {
+    const id = useApp.getState().appendUserMessage('/stats', undefined, SP);
+    expect(useApp.getState().messages[0]?.awaitingEcho).toBe(true);
+
+    useApp.getState().clearUserMessageAwaitingEcho(SP, id);
+    expect(useApp.getState().messages).toHaveLength(1);
+    expect(useApp.getState().messages[0]?.awaitingEcho).toBe(false);
+    expect(useApp.getState().sessionsMap[SP]?.[0]?.awaitingEcho).toBe(false);
+
+    // 后续若远端真的发来同文本消息，正常显示不被吞
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '/stats' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '/stats' }] } });
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '/stats', steered: false, queued: false },
+      { role: 'user', text: '/stats', steered: false, queued: false },
+    ]);
+  });
+
+  it('clearPendingEchoes 同时清空 awaitingEcho 与 echoPendingEnd 并同步 messages', () => {
+    useApp.getState().appendUserMessage('已发未完', undefined, SP);
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '已发未完' }] } });
+    useApp.getState().appendUserMessage('排队未发', { queued: true }, SP);
+
+    expect(useApp.getState().messages[0]?.echoPendingEnd).toBe(true);
+    expect(useApp.getState().messages[1]?.awaitingEcho).toBe(true);
+
+    useApp.getState().clearPendingEchoes(SP);
+    const msgs = useApp.getState().messages;
+    expect(msgs[0]?.awaitingEcho).toBe(false);
+    expect(msgs[0]?.echoPendingEnd).toBe(false);
+    expect(msgs[1]?.awaitingEcho).toBe(false);
+    expect(msgs[1]?.echoPendingEnd).toBe(false);
+    expect(useApp.getState().sessionsMap[SP]).toEqual(msgs);
+  });
+
+  it('agent_end 清掉残留 echoPendingEnd，但保留 awaitingEcho 不误伤排队消息', () => {
+    useApp.getState().appendUserMessage('继续', undefined, SP);
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+    // 模拟 message_end(user) 丢失，直接进入排队消息与 agent_end
+    useApp.getState().appendUserMessage('排队消息', { queued: true }, SP);
+    expect(useApp.getState().messages[0]?.echoPendingEnd).toBe(true);
+    expect(useApp.getState().messages[1]?.awaitingEcho).toBe(true);
+
+    ev({ type: 'agent_end' });
+    expect(useApp.getState().messages[0]?.echoPendingEnd).toBe(false);
+    expect(useApp.getState().messages[1]?.awaitingEcho).toBe(true);
+
+    // 之后新一轮远端同文本 '继续' 的 message_end 不会 FIFO 错命中第一条已清理的气泡
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+    ev({ type: 'message_end', message: { role: 'user', content: [{ type: 'text', text: '继续' }] } });
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '继续', steered: false, queued: false },
+      { role: 'user', text: '排队消息', steered: false, queued: true },
+      { role: 'user', text: '继续', steered: false, queued: false },
+    ]);
+  });
+
+  it('removeRestoredQueuedMessages 按退回文本精确删掉对应未回显排队气泡，不动已回显与未退回气泡', () => {
+    // 1) 已回显的 steered 消息（已在 tool 边界投递）
+    useApp.getState().appendUserMessage('已投递引导', { steered: true }, SP);
+    ev({ type: 'message_start', message: { role: 'user', steering: true, content: [{ type: 'text', text: '已投递引导' }] } });
+    ev({ type: 'message_end', message: { role: 'user', steering: true, content: [{ type: 'text', text: '已投递引导' }] } });
+    // 2) 未回显的 queued 消息（将被 abort_and_restore_queue 退回草稿）
+    useApp.getState().appendUserMessage('排队一', { queued: true }, SP);
+    useApp.getState().appendUserMessage('排队二', { queued: true }, SP);
+    // 3) 另一条未回显的 queued 消息（未出现在退回清单中，保留）
+    useApp.getState().appendUserMessage('保留排队', { queued: true }, SP);
+
+    useApp.getState().removeRestoredQueuedMessages(SP, ['已投递引导', '排队一', '排队二']);
+    expect(rolesAndTexts()).toEqual([
+      { role: 'user', text: '已投递引导', steered: true, queued: false },
+      { role: 'user', text: '保留排队', steered: false, queued: true },
+    ]);
+    expect(useApp.getState().sessionsMap[SP]).toEqual(useApp.getState().messages);
+  });
+
+  it('removePendingUserMessage 与 clearUserMessageAwaitingEcho 后，loadSessionMessages 不再被 hasAwaitingEcho 阻塞', async () => {
+    const g = globalThis as unknown as { window?: unknown };
+    const prevWindow = g.window;
+    const resolvers = new Map<string, (v: unknown[]) => void>();
+    g.window = {
+      omp: {
+        readSessionMessages: (p: string) => new Promise((r) => { resolvers.set(p, r); }),
+        saveWorkspaces: () => Promise.resolve(),
+      },
+    };
+    try {
+      const idFail = useApp.getState().appendUserMessage('失败消息', undefined, SP);
+      useApp.getState().removePendingUserMessage(SP, idFail);
+      const idSlash = useApp.getState().appendUserMessage('/stats', undefined, SP);
+      useApp.getState().clearUserMessageAwaitingEcho(SP, idSlash);
+
+      useApp.getState().loadSessionMessages(SP);
+      await vi.waitFor(() => expect(resolvers.has(SP)).toBe(true));
+      resolvers.get(SP)!([
+        { role: 'user', content: [{ type: 'text', text: '历史1' }] },
+        { role: 'assistant', content: [{ type: 'text', text: '历史答' }] },
+      ]);
+      await vi.waitFor(() => expect(useApp.getState().hydratedSessions[SP]).toBe(true));
+      expect(rolesAndTexts()).toEqual([
+        { role: 'user', text: '历史1', steered: false, queued: false },
+        { role: 'assistant', text: '历史答', steered: false, queued: false },
+      ]);
+    } finally {
+      g.window = prevWindow;
+    }
+  });
+
+  it('clearPendingEchoes({ onlyPendingEnd: true }) 只清 echoPendingEnd 而保留 awaitingEcho', () => {
+    useApp.getState().appendUserMessage('已发未完', undefined, SP);
+    ev({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: '已发未完' }] } });
+    useApp.getState().appendUserMessage('排队未发', { queued: true }, SP);
+
+    useApp.getState().clearPendingEchoes(SP, { onlyPendingEnd: true });
+    const msgs = useApp.getState().messages;
+    expect(msgs[0]?.echoPendingEnd).toBe(false);
+    expect(msgs[1]?.awaitingEcho).toBe(true);
+    expect(useApp.getState().sessionsMap[SP]).toEqual(msgs);
+  });
+
+  it('removeRestoredQueuedMessages({ splitMergedText: true }) 对旧版合并 d.text 能全清多条排队，同时不误拆含空行的单条消息', () => {
+    // 场景 1：旧版 omp 合并返回 d.text = "排队一\n\n排队二"，不得因 isUserEcho startsWith 只删第一条
+    useApp.getState().appendUserMessage('排队一', { queued: true }, SP);
+    useApp.getState().appendUserMessage('排队二', { queued: true }, SP);
+    useApp.getState().removeRestoredQueuedMessages(SP, ['排队一\n\n排队二'], { splitMergedText: true });
+    expect(useApp.getState().messages).toHaveLength(0);
+    expect(useApp.getState().sessionsMap[SP]).toHaveLength(0);
+
+    // 场景 2：单条含空行的多段排队消息，d.text 与气泡精确全等时整条移除而非拆分失配
+    useApp.getState().appendUserMessage('第一段\n\n第二段', { queued: true }, SP);
+    useApp.getState().removeRestoredQueuedMessages(SP, ['第一段\n\n第二段'], { splitMergedText: true });
+    expect(useApp.getState().messages).toHaveLength(0);
+    expect(useApp.getState().sessionsMap[SP]).toHaveLength(0);
+  });
+
+  it('isAuthoritativeIdleEmptyQueue 严格区分 queuedMessages 未提供（旧版 omp）与明确空队列', () => {
+    expect(isAuthoritativeIdleEmptyQueue(undefined)).toBe(false);
+    expect(isAuthoritativeIdleEmptyQueue({ isStreaming: true, queuedMessages: { steering: [], followUp: [] } })).toBe(false);
+    expect(isAuthoritativeIdleEmptyQueue({ isStreaming: false })).toBe(false);
+    expect(isAuthoritativeIdleEmptyQueue({ isStreaming: false, queuedMessageCount: 1, queuedMessages: { steering: [], followUp: [] } })).toBe(false);
+    expect(isAuthoritativeIdleEmptyQueue({ isStreaming: false, queuedMessages: { steering: ['x'], followUp: [] } })).toBe(false);
+    expect(isAuthoritativeIdleEmptyQueue({ isStreaming: false, queuedMessages: { steering: [], followUp: ['y'] } })).toBe(false);
+    expect(isAuthoritativeIdleEmptyQueue({ isStreaming: false, queuedMessageCount: 0, queuedMessages: { steering: [], followUp: [] } })).toBe(true);
+  });
+
+  it('nextIdleEchoSweep 需要连续两次空闲观测才清理同一气泡，新到达气泡不提前清标', () => {
+    const first = nextIdleEchoSweep(undefined, ['u1']);
+    expect(first.toClear).toEqual([]);
+    expect([...first.nextObserved]).toEqual(['u1']);
+
+    const second = nextIdleEchoSweep(first.nextObserved, ['u1', 'u2']);
+    expect(second.toClear).toEqual(['u1']);
+    expect([...second.nextObserved]).toEqual(['u2']);
   });
 });

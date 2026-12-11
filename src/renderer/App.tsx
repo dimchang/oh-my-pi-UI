@@ -8,6 +8,8 @@ import {
   isImageFile,
   shouldHealStuckStreaming,
   shouldHealFromDisk,
+  isAuthoritativeIdleEmptyQueue,
+  nextIdleEchoSweep,
   resolveDesiredSessionModel,
   reportCrashInterrupt,
   pushCrashInterruptToast,
@@ -376,6 +378,11 @@ export default function App(): React.ReactElement {
     const sessionsMap = { ...st.sessionsMap };
     delete sessionsMap[cur];
     if (buf) sessionsMap[realPath] = buf;
+    const hydratedSessions = { ...st.hydratedSessions };
+    if (hydratedSessions[cur]) {
+      delete hydratedSessions[cur];
+      hydratedSessions[realPath] = true;
+    }
     const procStateMap = { ...st.procStateMap };
     delete procStateMap[cur];
     if (ps) procStateMap[realPath] = ps;
@@ -401,6 +408,7 @@ export default function App(): React.ReactElement {
           : x));
     st.setState({
       sessionsMap,
+      hydratedSessions,
       procStateMap,
       uiQueue,
       sessions,
@@ -777,7 +785,7 @@ export default function App(): React.ReactElement {
         reportCrashInterrupt(sessionPath, { source: 'exit', detail: `退出码 ${code}` });
       }
       // 0.5.21：清理逻辑提取为 clearSessionProc（reconcile/healFromDisk 失联路径复用）
-      clearSessionProc(sessionPath, { exitedCode: code });
+      clearSessionProc(sessionPath, { exitedCode: code, clearPendingEchoes: true });
       // 主动重启（切权限模式）触发的退出：跳过下面的 temp 丢弃/迁移与崩溃自愈，
       // 由发起方 acquire 新权限模式的进程（否则 temp 占位会被 discardTempSession 删掉）。
       if (selfRestartKeys.current.delete(sessionPath)) return;
@@ -1101,6 +1109,8 @@ export default function App(): React.ReactElement {
     // onSelectSession 当成空的新会话丢弃。
     if (sp.startsWith(TEMP_KEY_PREFIX)) tempSubmittedKeys.current.add(sp);
     if (useApp.getState().uncommittedSessions[sp]) autoNameTempSession(sp, text, attachments);
+    let appendedKey: string | null = null;
+    let appendedMsgId: string | null = null;
     const doSend = async () => {
       const imageRefs = await collectImageRefs(attachments, (name) =>
         pushToast(`图片 ${name} 读取失败，已跳过`, 'error'),
@@ -1117,21 +1127,31 @@ export default function App(): React.ReactElement {
       await awaitModelRestore(key);
       // 显式传 key（2026-09-14 修复 P0-3）：appendUserMessage 内部不再重读 currentSessionPath，
       // 杜绝两次 await 之间指针切换导致「气泡进 X、prompt 进 Y」。
-      useApp.getState().appendUserMessage(text, { attachments }, key);
+      appendedKey = key;
+      appendedMsgId = useApp.getState().appendUserMessage(text, { attachments }, key);
       if (key.startsWith('__new_')) tempSubmittedKeys.current.add(key);
       autoNameTempSession(key, text, attachments);
       // 消息已进缓冲 = 该会话不再是"空的新会话"（切走时不该被丢弃）
       useApp.getState().commitSession(key);
       committedKeys.current.add(key);
-      await rpc.prompt(key, promptText, imageRefs);
+      const res = await rpc.prompt(key, promptText, imageRefs);
+      if ((res.data as { agentInvoked?: boolean } | undefined)?.agentInvoked === false && appendedMsgId) {
+        useApp.getState().clearUserMessageAwaitingEcho(key, appendedMsgId);
+      }
       refreshSessions();
     };
     void doSend().catch((err) => {
-      // 发送失败：正文还回该会话草稿（InputBox 提交时已清空），用户不必重打。
+      // 发送失败：先回滚尚未回显的乐观气泡，再把正文还回草稿（InputBox 提交时已清空），用户不必重打。
       // 也没必要让会话保持「已提交」——空 temp 交回切走时的清理逻辑。
+      if (appendedKey && appendedMsgId) {
+        useApp.getState().removePendingUserMessage(appendedKey, appendedMsgId);
+      }
       const stNow = useApp.getState();
       if (!(stNow.composerDrafts[sp!]?.text ?? '').trim()) stNow.setComposerText(sp!, text);
       if (!(stNow.sessionsMap[sp!]?.length ?? 0)) tempSubmittedKeys.current.delete(sp!);
+      if (appendedKey && !(stNow.sessionsMap[appendedKey]?.length ?? 0)) {
+        tempSubmittedKeys.current.delete(appendedKey);
+      }
       if (maybeOpenModelRestore(err, sp!, cwd, approvalMode)) return;
       pushToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     });
@@ -1211,6 +1231,8 @@ export default function App(): React.ReactElement {
     // 同步上架 + 提交中标记（同 onSend，见那里的注释）
     if (sp.startsWith(TEMP_KEY_PREFIX)) tempSubmittedKeys.current.add(sp);
     if (useApp.getState().uncommittedSessions[sp]) autoNameTempSession(sp, text, attachments);
+    let appendedKey: string | null = null;
+    let appendedMsgId: string | null = null;
     const doGuide = async () => {
       const imageRefs = await collectImageRefs(attachments, (name) =>
         pushToast(`图片 ${name} 读取失败，已跳过`, 'error'),
@@ -1220,7 +1242,8 @@ export default function App(): React.ReactElement {
       await rpc.acquire(key, cwd, approvalMode);
       key = await adoptRealSessionId(key);
       await awaitModelRestore(key);
-      useApp.getState().appendUserMessage(text, { steered: true, attachments }, key);
+      appendedKey = key;
+      appendedMsgId = useApp.getState().appendUserMessage(text, { steered: true, attachments }, key);
       if (key.startsWith('__new_')) tempSubmittedKeys.current.add(key);
       autoNameTempSession(key, text, attachments);
       useApp.getState().commitSession(key);
@@ -1229,9 +1252,15 @@ export default function App(): React.ReactElement {
       refreshSessions();
     };
     void doGuide().catch((err) => {
+      if (appendedKey && appendedMsgId) {
+        useApp.getState().removePendingUserMessage(appendedKey, appendedMsgId);
+      }
       const stNow = useApp.getState();
       if (!(stNow.composerDrafts[sp!]?.text ?? '').trim()) stNow.setComposerText(sp!, text);
       if (!(stNow.sessionsMap[sp!]?.length ?? 0)) tempSubmittedKeys.current.delete(sp!);
+      if (appendedKey && !(stNow.sessionsMap[appendedKey]?.length ?? 0)) {
+        tempSubmittedKeys.current.delete(appendedKey);
+      }
       if (maybeOpenModelRestore(err, sp!, cwd, approvalMode)) return;
       pushToast(`引导失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     });
@@ -1251,6 +1280,8 @@ export default function App(): React.ReactElement {
     // 同步上架 + 提交中标记（同 onSend，见那里的注释）
     if (sp.startsWith(TEMP_KEY_PREFIX)) tempSubmittedKeys.current.add(sp);
     if (useApp.getState().uncommittedSessions[sp]) autoNameTempSession(sp, text, attachments);
+    let appendedKey: string | null = null;
+    let appendedMsgId: string | null = null;
     const doQueue = async () => {
       const imageRefs = await collectImageRefs(attachments, (name) =>
         pushToast(`图片 ${name} 读取失败，已跳过`, 'error'),
@@ -1261,7 +1292,8 @@ export default function App(): React.ReactElement {
       key = await adoptRealSessionId(key);
       await awaitModelRestore(key);
       // 显式传 key（同 onSend，P0-3）：气泡与 follow_up 目标必须同一会话
-      useApp.getState().appendUserMessage(text, { queued: true, attachments }, key);
+      appendedKey = key;
+      appendedMsgId = useApp.getState().appendUserMessage(text, { queued: true, attachments }, key);
       if (key.startsWith('__new_')) tempSubmittedKeys.current.add(key);
       autoNameTempSession(key, text, attachments);
       useApp.getState().commitSession(key);
@@ -1270,9 +1302,15 @@ export default function App(): React.ReactElement {
       refreshSessions();
     };
     void doQueue().catch((err) => {
+      if (appendedKey && appendedMsgId) {
+        useApp.getState().removePendingUserMessage(appendedKey, appendedMsgId);
+      }
       const stNow = useApp.getState();
       if (!(stNow.composerDrafts[sp!]?.text ?? '').trim()) stNow.setComposerText(sp!, text);
       if (!(stNow.sessionsMap[sp!]?.length ?? 0)) tempSubmittedKeys.current.delete(sp!);
+      if (appendedKey && !(stNow.sessionsMap[appendedKey]?.length ?? 0)) {
+        tempSubmittedKeys.current.delete(appendedKey);
+      }
       if (maybeOpenModelRestore(err, sp!, cwd, approvalMode)) return;
       pushToast(`排队失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     });
@@ -1324,8 +1362,13 @@ export default function App(): React.ReactElement {
         } | undefined;
         const extractMsg = (item: string | { text?: string; message?: string }): string =>
           typeof item === 'string' ? item : (item.text ?? item.message ?? '');
-        const restored = d?.text
-          ?? [...(d?.steering ?? []), ...(d?.followUp ?? [])].map(extractMsg).filter(Boolean).join('\n\n');
+        const queueItems = [...(d?.steering ?? []), ...(d?.followUp ?? [])].map(extractMsg).filter(Boolean);
+        if (queueItems.length > 0) {
+          stNow.removeRestoredQueuedMessages(sp, queueItems);
+        } else if (d?.text) {
+          stNow.removeRestoredQueuedMessages(sp, [d.text], { splitMergedText: true });
+        }
+        const restored = d?.text ?? queueItems.join('\n\n');
         if (restored) {
           const curDraft = stNow.composerDrafts[sp]?.text ?? '';
           stNow.setComposerText(sp, curDraft ? `${curDraft}\n\n${restored}` : restored);
@@ -1357,7 +1400,17 @@ export default function App(): React.ReactElement {
       const st = useApp.getState();
       const now = Date.now();
       for (const [path, ps] of Object.entries(st.procStateMap)) {
-        if (!ps.isStreaming) continue;
+        if (!ps.isStreaming) {
+          // 低频空闲僵尸回显清扫：仅对在线、空闲且 buffer 里存在 awaitingEcho 的会话发起一次
+          // get_state（常规状态下零 RPC），连续两次确认权威空闲且队列明确为空后才清标。
+          if (ps.status === 'online' && st.sessionsMap[path]?.some((m) => m.awaitingEcho)) {
+            void sweepIdleAwaitingEcho(path);
+          } else {
+            prevIdleEchoIds.delete(path);
+          }
+          continue;
+        }
+        prevIdleEchoIds.delete(path);
         const silentMs = now - (ps.lastFrameAt ?? 0);
         if (ps.status === 'online') {
           // 在线：以 omp 内部 isStreaming 为权威真值对账（自愈/挂死提示都由此触发）
@@ -1544,6 +1597,8 @@ export default function App(): React.ReactElement {
     const st = useApp.getState();
     const sessionsMap = { ...st.sessionsMap };
     delete sessionsMap[path];
+    const hydratedSessions = { ...st.hydratedSessions };
+    delete hydratedSessions[path];
     const procStateMap = { ...st.procStateMap };
     delete procStateMap[path];
     const sessionNames = { ...st.sessionNames };
@@ -1563,6 +1618,7 @@ export default function App(): React.ReactElement {
     const wasCurrent = st.currentSessionPath === path;
     useApp.getState().setState({
       sessionsMap,
+      hydratedSessions,
       procStateMap,
       sessionNames,
       uiQueue,
@@ -1670,6 +1726,8 @@ export default function App(): React.ReactElement {
     // **后续任何 RPC 都必须用这个 key** —— 继续用 tempKey 会以
     // "omp process not online for session: __new_xxx" 失败（2026-11-10 实证）。
     let key = tempKey;
+    let appendedKey: string | null = null;
+    let appendedMsgId: string | null = null;
     try {
       tempCwdRef.current.set(tempKey, task.cwd);
       // 预播种任务模型到 lastModelMap（只写 map 不动全局兜底）：新会话进程 ready 时
@@ -1691,7 +1749,8 @@ export default function App(): React.ReactElement {
       key = await adoptRealSessionId(tempKey);
       // 等 onReady 那条模型恢复链落定，否则首条消息会跑在 omp config 默认模型上。
       await awaitModelRestore(key);
-      useApp.getState().appendUserMessage(task.prompt, {}, key);
+      appendedKey = key;
+      appendedMsgId = useApp.getState().appendUserMessage(task.prompt, {}, key);
       // 先命名再上架：侧栏出现的第一个状态就是有名字的会话（与手动发送同序）
       useApp.getState().renameSession(key, task.name);
       useApp.getState().upsertSessionPlaceholder(key, task.cwd);
@@ -1701,10 +1760,16 @@ export default function App(): React.ReactElement {
       if (task.model?.provider && task.model?.id) {
         await rpc.setModel(key, task.model.provider, task.model.id).catch(() => undefined);
       }
-      await rpc.prompt(key, task.prompt);
+      const res = await rpc.prompt(key, task.prompt);
+      if ((res.data as { agentInvoked?: boolean } | undefined)?.agentInvoked === false && appendedMsgId) {
+        useApp.getState().clearUserMessageAwaitingEcho(key, appendedMsgId);
+      }
       void refreshSessions();
     } catch (e) {
       forgetRun();
+      if (appendedKey && appendedMsgId) {
+        useApp.getState().removePendingUserMessage(appendedKey, appendedMsgId);
+      }
       const failed: AutomationRun = {
         ...run,
         finishedAt: Date.now(),
@@ -1847,8 +1912,13 @@ export default function App(): React.ReactElement {
       contextUsage: undefined,
       tokensPerSecond: undefined,
     });
-    // 若该会话从未缓冲过，从磁盘读历史
-    if (!stNow.sessionsMap[s.path]) {
+    // 若该会话从未缓冲过，或仅有后台实时帧缓冲、尚未从磁盘水合完整历史（且当前未在流式生成）→ 从磁盘补读完整历史
+    const needsDiskHydrate = !stNow.sessionsMap[s.path]
+      || (!stNow.hydratedSessions[s.path]
+        && !ps?.isStreaming
+        && !s.path.startsWith(TEMP_KEY_PREFIX)
+        && !stNow.uncommittedSessions[s.path]);
+    if (needsDiskHydrate) {
       useApp.getState().loadSessionMessages(s.path);
     }
     if (ps?.status === 'online') {
@@ -1931,7 +2001,7 @@ export default function App(): React.ReactElement {
           if (d.text) useApp.getState().setDraftInput(d.text);
           useApp.getState().setCurrentSessionPath(s.path);
           void refreshSessions();
-          useApp.getState().loadSessionMessages(s.path);
+          useApp.getState().loadSessionMessages(s.path, { force: true });
           pushToast('分叉成功，可编辑消息后重新发送', 'info');
         } else {
           pushToast(`分叉失败：${r.error ?? '未知错误'}`, 'error');
@@ -2624,7 +2694,10 @@ function getWorkDir(): string {
 /** 会话进程失联/退出的公共清理（0.5.21 提取自 onExit，01a0cc6c 事故）。
  *  只做「状态复位 + 当前会话遮罩」：**不含** tempKey 迁移与自动 respawn——
  *  失联清理不自动重拉进程（会凭空造进程），下次 prompt 走既有 acquire 路径即可自愈。 */
-function clearSessionProc(sessionPath: string, opts?: { exitedCode?: number | null }): void {
+const prevIdleEchoIds = new Map<string, Set<string>>();
+
+function clearSessionProc(sessionPath: string, opts?: { exitedCode?: number | null; clearPendingEchoes?: boolean }): void {
+  prevIdleEchoIds.delete(sessionPath);
   useApp.getState().setProcState(sessionPath, {
     status: 'offline',
     isStreaming: false,
@@ -2632,6 +2705,9 @@ function clearSessionProc(sessionPath: string, opts?: { exitedCode?: number | nu
     stuckSince: undefined,
     reconFailCount: 0,
   });
+  if (opts?.clearPendingEchoes) {
+    useApp.getState().clearPendingEchoes(sessionPath);
+  }
   if (sessionPath === useApp.getState().currentSessionPath) {
     useApp.getState().setOmpExited(opts?.exitedCode ?? null);
   }
@@ -2669,6 +2745,8 @@ async function healFromDisk(sessionPath: string): Promise<void> {
     if (sessionPath === st2.currentSessionPath) {
       st2.setState({ isStreaming: false, isAborting: false });
     }
+    // 磁盘已明确以 stop 收尾 → 清理残留待回显标记，避免 loadSessionMessages 被 hasAwaitingEcho 阻塞
+    st2.clearPendingEchoes(sessionPath);
     st2.loadSessionMessages(sessionPath);
     const label = sessionPath.split(/[\\/]/).pop() ?? sessionPath;
     st2.pushToast(`会话「${label}」的回合已在后台完成（磁盘对账自愈），已重载历史`, 'info');
@@ -2701,8 +2779,9 @@ async function reconcileStreamingState(sessionPath: string, stuckAfterMs: number
     // RPC 往返期间有新帧到达 → 帧流是权威，不覆写（可能已 agent_end 或新回合已 agent_start）
     if ((psNow.lastFrameAt ?? 0) > sentAt) return;
     if (d.isStreaming === false) {
-      // omp 内部已结束、帧流丢了 agent_end → 以 omp 为准重置镜像，橙点解除
+      // omp 内部已结束、帧流丢了 agent_end → 以 omp 为准重置镜像，橙点解除并补清 echoPendingEnd
       stNow.setProcState(sessionPath, { isStreaming: false, isAborting: false, stuckSince: undefined, reconFailCount: 0 });
+      stNow.clearPendingEchoes(sessionPath, { onlyPendingEnd: true });
       if (pathsEqual(sessionPath, stNow.currentSessionPath ?? '')) {
         stNow.setState({ isStreaming: false, isAborting: false });
       }
@@ -2724,12 +2803,60 @@ async function reconcileStreamingState(sessionPath: string, stuckAfterMs: number
     const msg = e instanceof Error ? e.message : String(e);
     if (msg.includes('not online')) {
       // 进程已不在池：权威死亡证据（exit 在主进程发生过、事件丢失），立即清理，不必等计数
-      clearSessionProc(sessionPath);
+      clearSessionProc(sessionPath, { clearPendingEchoes: true });
       const label = sessionPath.split(/[\\/]/).pop() ?? sessionPath;
       useApp.getState().pushToast(`会话「${label}」进程已失联，发送消息将自动重连`, 'warning');
       return;
     }
     markReconFail(sessionPath, msg.slice(0, 80));
+  }
+}
+
+/** 30s 看门狗空闲僵尸回显清扫：覆盖「agent_end 已到达或从未进流式，但 user 回显帧丢失」场景。
+ *  仅当 get_state 权威返回 isStreaming=false 且 queuedMessages 明确为空数组、往返无新帧、
+ *  且连续两次观测到同一 awaitingEcho 气泡 id 时才清标，免疫 60ms 在途窗口与长排队消息。 */
+async function sweepIdleAwaitingEcho(sessionPath: string): Promise<void> {
+  const st0 = useApp.getState();
+  const ps0 = st0.procStateMap[sessionPath];
+  if (!ps0 || ps0.status !== 'online' || ps0.isStreaming || !st0.sessionsMap[sessionPath]?.some((m) => m.awaitingEcho)) {
+    prevIdleEchoIds.delete(sessionPath);
+    return;
+  }
+  const sentAt = Date.now();
+  try {
+    const r = await rpc.getState(sessionPath, 3000);
+    if (!r.success) {
+      prevIdleEchoIds.delete(sessionPath);
+      return;
+    }
+    const d = r.data as RpcSessionState | undefined;
+    const stNow = useApp.getState();
+    const psNow = stNow.procStateMap[sessionPath];
+    if (
+      !psNow
+      || psNow.status !== 'online'
+      || psNow.isStreaming
+      || (psNow.lastFrameAt ?? 0) > sentAt
+      || !isAuthoritativeIdleEmptyQueue(d)
+    ) {
+      prevIdleEchoIds.delete(sessionPath);
+      return;
+    }
+    const currentIds = (stNow.sessionsMap[sessionPath] ?? [])
+      .filter((m) => m.awaitingEcho)
+      .map((m) => m.id);
+    if (currentIds.length === 0) {
+      prevIdleEchoIds.delete(sessionPath);
+      return;
+    }
+    const { toClear, nextObserved } = nextIdleEchoSweep(prevIdleEchoIds.get(sessionPath), currentIds);
+    for (const id of toClear) {
+      stNow.clearUserMessageAwaitingEcho(sessionPath, id);
+    }
+    if (nextObserved.size > 0) prevIdleEchoIds.set(sessionPath, nextObserved);
+    else prevIdleEchoIds.delete(sessionPath);
+  } catch {
+    prevIdleEchoIds.delete(sessionPath);
   }
 }
 

@@ -12,6 +12,7 @@ import type {
   ContextUsage,
   ModelInfo,
   QueuedMessagesSnapshot,
+  RpcSessionState,
   SlashCommand,
   ThinkingLevel,
   TodoPhase,
@@ -154,6 +155,10 @@ export interface ChatMessage {
   queued?: boolean;
   /** 随消息附带的文件（历史消息中点击可在系统应用/文件管理器打开） */
   attachments?: Attachment[];
+  /** 本地输入框乐观插入后尚未收到 omp 回显的标记；命中一次即消费，避免重复且允许后续相同文本（如多次「你好」）正常入列。 */
+  awaitingEcho?: boolean;
+  /** message_start(user) 已匹配/新建该气泡、正等待配对的 message_end(user) 收尾的标记。 */
+  echoPendingEnd?: boolean;
 }
 
 export interface UiRequest {
@@ -260,6 +265,9 @@ interface AppState {
   /** per-session 消息缓冲：sessionPath -> ChatMessage[]。
    *  每会话一进程，帧带 __sessionPath 路由到对应缓冲槽，UI 显示 currentSessionPath 的槽。 */
   sessionsMap: Record<string, ChatMessage[]>;
+  /** 已通过读盘（loadSessionMessages）或本地新建（resetChat）完整水合过的会话集合。
+   *  仅收到后台实时帧而建立的 sessionsMap 槽位不在此集合中，切入时仍可触发一次读盘补齐旧历史。 */
+  hydratedSessions: Record<string, true>;
   /** per-session 进程状态：每个会话的 omp 进程在线/流式/中止状态。
    *  全局 isStreaming/isAborting 派生自 currentSessionPath 对应的 ProcState。 */
   procStateMap: Record<string, ProcState>;
@@ -520,11 +528,19 @@ interface AppState {
 
   // 会话消息：per-session 缓冲
   /** 从磁盘读某会话历史并缓冲 */
-  loadSessionMessages(path: string): void;
-  /** 往当前显示会话追加一条 user 消息（onSend 用）。opts.steered=true 标记为 steer（改写方向）。 */
+  loadSessionMessages(path: string, opts?: { force?: boolean }): void;
+  /** 往当前显示会话追加一条 user 消息（onSend 用），返回新建气泡 id。opts.steered=true 标记为 steer（改写方向）。 */
   /** 追加用户消息气泡。sessionPath 显式传入（2026-09-14 修复：内部重读 currentSessionPath
    *  会与 onSend 持有的快照失配——两次 await 之间指针切换会让气泡与 prompt 进不同会话）。 */
-  appendUserMessage(text: string, opts?: { steered?: boolean; queued?: boolean; attachments?: Attachment[] }, sessionPath?: string): void;
+  appendUserMessage(text: string, opts?: { steered?: boolean; queued?: boolean; attachments?: Attachment[] }, sessionPath?: string): string;
+  /** RPC 发送失败时回滚仍未回显（awaitingEcho）的乐观用户气泡，同步更新 sessionsMap 与 messages。 */
+  removePendingUserMessage(sessionPath: string, id: string): void;
+  /** 本地斜杠命令等不触发 agent 回合（agentInvoked=false）时清除待回显标记（保留气泡）。 */
+  clearUserMessageAwaitingEcho(sessionPath: string, id: string): void;
+  /** 进程权威退出/失联时清空残留的 awaitingEcho 与 echoPendingEnd，解除水合与 FIFO 阻塞。 */
+  clearPendingEchoes(sessionPath: string, opts?: { onlyPendingEnd?: boolean }): void;
+  /** abort_and_restore_queue 成功退回草稿时，按实际退回文本精确移除对应的未回显排队/引导气泡。 */
+  removeRestoredQueuedMessages(sessionPath: string, restoredTexts: string[], opts?: { splitMergedText?: boolean }): void;
   resetChat(): void;
   // 进程池状态
   /** 部分更新某会话的进程状态（合并写入） */
@@ -604,7 +620,11 @@ function toUsage(msg: AgentMessage): ChatMessage['usage'] {
  *  output_text 与 text 同义，toolCall 由 tool_execution_* 事件单独建卡，此处跳过。
  *  相邻 thinking 合并为一个 part，避免渲染出多个"思考过程"折叠块。 */
 function contentToParts(msg: AgentMessage): MessagePart[] {
-  const content = msg.content ?? [];
+  if (typeof (msg.content as unknown) === 'string') {
+    const t = msg.content as unknown as string;
+    return t ? [{ kind: 'text', text: t }] : [];
+  }
+  const content = Array.isArray(msg.content) ? msg.content : [];
   // 该消息是否含 toolCall：含 ⇒ 其中的文本块全是过程说明（中间叙述），渲染时默认折叠。
   // 实测本项目全部会话 1554 条 assistant 消息：371 条"文本 + toolCall"（文本恒在 toolCall 之前）、
   // 0 条"文本在 toolCall 之后"、19 条"纯文本无 toolCall"（=最终回答）。
@@ -695,13 +715,63 @@ function textOfParts(parts: MessagePart[]): string {
   return parts.map((p) => (p.kind === 'text' ? p.text : '')).join('');
 }
 
-/** omp 的 user 回显（message_end）是否对应本地这条气泡：omp 实发文本 = 本地文本，或本地文本 + 附件路径块。
- *  不能"取最后一条 user 就覆盖"：消息桥（企业微信/飞书）直接向会话进程投 prompt、本地不建气泡；
- *  steer 也会越过排队中的 follow_up 先送达——这两种情况下最后一条 user 都不是本次回显的那条，
- *  盲目覆盖会把别的问题气泡改写掉。对不上时保持本地气泡原样。 */
+const ATTACHED_FILES_HEADER = 'Attached files (absolute paths, read them as needed):\n';
+
+function countImageBlocks(content: unknown): number {
+  if (!Array.isArray(content)) return 0;
+  let n = 0;
+  for (const c of content) {
+    if (c && typeof c === 'object' && (c as { type?: string }).type === 'image') n++;
+  }
+  return n;
+}
+
+function imagePlaceholderParts(count: number): MessagePart[] {
+  return [{ kind: 'text', text: count > 1 ? `[${count} 张图片]` : '[图片]' }];
+}
+
+/** omp 的 user 回显（message_start / message_end）是否对应本地这条气泡：omp 实发文本 = 本地文本，
+ *  或本地文本 + 附件路径块（含空文本 + 非图片附件）。 */
 function isUserEcho(local: ChatMessage, ompText: string): boolean {
   const localText = textOfParts(local.parts);
-  return localText === '' ? ompText === '' : ompText === localText || ompText.startsWith(`${localText}\n\n`);
+  if (localText !== '') {
+    return ompText === localText || ompText.startsWith(`${localText}\n\n`);
+  }
+  if (ompText === '') return true;
+  const fileAtts = (local.attachments ?? []).filter((a) => a.kind !== 'image' && !isImageFile(a.name));
+  if (fileAtts.length > 0) {
+    const expected = `${ATTACHED_FILES_HEADER}${fileAtts.map((a) => `- ${a.path}`).join('\n')}`;
+    if (ompText === expected) return true;
+  }
+  return false;
+}
+
+/** get_state 是否明确表明 omp 当前完全空闲且不存在任何待消费排队/引导消息。
+ *  注意：queuedMessages === undefined 代表旧版 omp 未提供队列快照，必须保守返回 false。 */
+export function isAuthoritativeIdleEmptyQueue(
+  state: Pick<RpcSessionState, 'isStreaming' | 'queuedMessageCount' | 'queuedMessages'> | undefined,
+): boolean {
+  if (!state || state.isStreaming !== false) return false;
+  if ((state.queuedMessageCount ?? 0) > 0) return false;
+  const qm = state.queuedMessages;
+  if (!qm) return false;
+  return Array.isArray(qm.steering) && qm.steering.length === 0
+    && Array.isArray(qm.followUp) && qm.followUp.length === 0;
+}
+
+/** 30s 看门狗空闲清扫两阶段判别：同一 awaitingEcho 气泡连续两次被观测到权威空闲后才清标，
+ *  避免「prompt 已 ack、message_start(user) 尚在 60ms 帧在途」窗口被误清。 */
+export function nextIdleEchoSweep(
+  prevIds: ReadonlySet<string> | undefined,
+  currentAwaitingIds: readonly string[],
+): { toClear: string[]; nextObserved: Set<string> } {
+  const toClear: string[] = [];
+  const nextObserved = new Set<string>();
+  for (const id of currentAwaitingIds) {
+    if (prevIds?.has(id)) toClear.push(id);
+    else nextObserved.add(id);
+  }
+  return { toClear, nextObserved };
 }
 
 
@@ -959,6 +1029,7 @@ export const useApp = create<AppState>((set, get) => ({
   creatingSession: false,
   messages: [],
   sessionsMap: {},
+  hydratedSessions: {},
   procStateMap: {},
   toasts: [],
   crashInterrupted: {},
@@ -1690,7 +1761,8 @@ export const useApp = create<AppState>((set, get) => ({
       ...st.procStateMap,
       [path]: { status: 'online' as const, isStreaming: false, isAborting: false },
     };
-    set({ sessionsMap, procStateMap, messages: [], isStreaming: false, isAborting: false, subagents: [], subagentsAt: 0 });
+    const hydratedSessions = { ...st.hydratedSessions, [path]: true as const };
+    set({ sessionsMap, hydratedSessions, procStateMap, messages: [], isStreaming: false, isAborting: false, subagents: [], subagentsAt: 0 });
   },
 
   ensureOnline: async (sessionPath, opts) => {
@@ -1785,7 +1857,7 @@ export const useApp = create<AppState>((set, get) => ({
     crashDismissed: { ...s.crashDismissed, [sessionPath]: Date.now() },
   })),
 
-  loadSessionMessages: (path) => {
+  loadSessionMessages: (path, opts) => {
     // 从磁盘读历史（进程未拉起时显示磁盘内容）
     // 每次调用递增 epoch；callback 拿到结果时若发现 epoch 已变（说明等待期间又有新加载），
     // 就丢弃，避免把旧结果覆盖到新的 sessionsMap 上（rapid switch 时尤其重要）。
@@ -1809,9 +1881,10 @@ export const useApp = create<AppState>((set, get) => ({
         const psNow = stNow.procStateMap[path];
         const existing = stNow.sessionsMap[path];
         const framesArrivedDuringRead = (psNow?.lastFrameAt ?? 0) > readStartFrameAt || Boolean(psNow?.isStreaming);
-        if (existing && existing.length > 0 && framesArrivedDuringRead) {
+        const hasAwaitingEcho = Boolean(existing?.some((m) => m.awaitingEcho));
+        if (!opts?.force && existing && existing.length > 0 && (framesArrivedDuringRead || hasAwaitingEcho)) {
           pushFrameDiag({ t: Date.now(), type: 'loadSessionMessages.skipStale', sp: path, display: path === stNow.currentSessionPath, buf: existing.length });
-          return; // 快照已过时：实时 buffer 更新，覆盖会丢 in-flight 消息
+          return; // 快照已过时或仍有待回显乐观气泡：放弃覆盖（不置 hydratedSessions）
         }
         // 重建消息列表：toolResult 不再混入正文（会被 ReactMarkdown 当成大标题），
         // 而是重建为 ToolPart 走 ToolCard（自带折叠）。其余走 contentToParts。
@@ -1844,6 +1917,9 @@ export const useApp = create<AppState>((set, get) => ({
           let parts = contentToParts(m);
           if (parts.length === 0 && errorText) {
             parts = [{ kind: 'text', text: `⚠️ **模型请求失败**\n\n${errorText}` }];
+          } else if (parts.length === 0 && m.role === 'user') {
+            const imgCount = countImageBlocks(m.content);
+            if (imgCount > 0) parts = imagePlaceholderParts(imgCount);
           }
           chat.push({
             id: nid(),
@@ -1862,11 +1938,17 @@ export const useApp = create<AppState>((set, get) => ({
           });
         }
         const st = get();
+        const latestExisting = st.sessionsMap[path];
+        if (!opts?.force && latestExisting && latestExisting.length > 0 && chat.length < latestExisting.length) {
+          pushFrameDiag({ t: Date.now(), type: 'loadSessionMessages.skipShorterDisk', sp: path, display: path === st.currentSessionPath, buf: latestExisting.length });
+          return; // 磁盘未 flush 导致快照短于内存 buffer：放弃覆盖（不置 hydratedSessions）
+        }
         const sessionsMap = { ...st.sessionsMap, [path]: chat };
+        const hydratedSessions = { ...st.hydratedSessions, [path]: true as const };
         if (path === (st.currentSessionPath ?? '')) {
-          set({ sessionsMap, messages: chat });
+          set({ sessionsMap, hydratedSessions, messages: chat });
         } else {
-          set({ sessionsMap });
+          set({ sessionsMap, hydratedSessions });
         }
       });
     }).catch((e) =>
@@ -1890,14 +1972,93 @@ export const useApp = create<AppState>((set, get) => ({
       steered: opts?.steered ?? false,
       queued: opts?.queued ?? false,
       attachments: opts?.attachments ?? [],
+      awaitingEcho: true,
     };
     const buf = st.sessionsMap[path] ? [...st.sessionsMap[path], userMsg] : [userMsg];
     const sessionsMap = { ...st.sessionsMap, [path]: buf };
-    if (path === (st.currentSessionPath ?? '')) {
+    if (pathsEqual(path, st.currentSessionPath ?? '')) {
       set({ sessionsMap, messages: buf });
     } else {
       set({ sessionsMap });
     }
+    return userMsg.id;
+  },
+
+  removePendingUserMessage: (sessionPath, id) => {
+    const st = get();
+    const buf = st.sessionsMap[sessionPath];
+    if (!buf?.length) return;
+    const idx = buf.findIndex((m) => m.id === id && m.awaitingEcho);
+    if (idx < 0) return;
+    const next = buf.filter((_, i) => i !== idx);
+    const sessionsMap = { ...st.sessionsMap, [sessionPath]: next };
+    set(pathsEqual(sessionPath, st.currentSessionPath ?? '') ? { sessionsMap, messages: next } : { sessionsMap });
+  },
+
+  clearUserMessageAwaitingEcho: (sessionPath, id) => {
+    const st = get();
+    const buf = st.sessionsMap[sessionPath];
+    if (!buf?.length) return;
+    const idx = buf.findIndex((m) => m.id === id && m.awaitingEcho);
+    if (idx < 0) return;
+    const next = [...buf];
+    next[idx] = { ...next[idx]!, awaitingEcho: false };
+    const sessionsMap = { ...st.sessionsMap, [sessionPath]: next };
+    set(pathsEqual(sessionPath, st.currentSessionPath ?? '') ? { sessionsMap, messages: next } : { sessionsMap });
+  },
+
+  clearPendingEchoes: (sessionPath, opts) => {
+    const st = get();
+    const buf = st.sessionsMap[sessionPath];
+    const onlyEnd = Boolean(opts?.onlyPendingEnd);
+    const hasStale = onlyEnd
+      ? buf?.some((m) => m.echoPendingEnd)
+      : buf?.some((m) => m.awaitingEcho || m.echoPendingEnd);
+    if (!buf || !hasStale) return;
+    const next = buf.map((m) => {
+      if (onlyEnd) return m.echoPendingEnd ? { ...m, echoPendingEnd: false } : m;
+      return m.awaitingEcho || m.echoPendingEnd ? { ...m, awaitingEcho: false, echoPendingEnd: false } : m;
+    });
+    const sessionsMap = { ...st.sessionsMap, [sessionPath]: next };
+    set(pathsEqual(sessionPath, st.currentSessionPath ?? '') ? { sessionsMap, messages: next } : { sessionsMap });
+  },
+
+  removeRestoredQueuedMessages: (sessionPath, restoredTexts, opts) => {
+    const st = get();
+    const buf = st.sessionsMap[sessionPath];
+    let items = restoredTexts.filter((t) => t.trim() !== '');
+    if (!buf?.length || items.length === 0) return;
+    if (opts?.splitMergedText && items.length === 1 && items[0]!.includes('\n\n')) {
+      const mergedTrim = items[0]!.trim();
+      const hasExactSingle = buf.some(
+        (m) => m.role === 'user' && m.awaitingEcho && (m.queued || m.steered) && textOfParts(m.parts).trim() === mergedTrim,
+      );
+      if (!hasExactSingle) {
+        items = items[0]!.split(/\n\n+/).map((s) => s.trim()).filter(Boolean);
+      }
+    }
+    const removed = new Set<number>();
+    for (const rt of items) {
+      const rtTrim = rt.trim();
+      for (let i = 0; i < buf.length; i++) {
+        if (removed.has(i)) continue;
+        const m = buf[i];
+        if (
+          m
+          && m.role === 'user'
+          && m.awaitingEcho
+          && (m.queued || m.steered)
+          && (isUserEcho(m, rt) || isUserEcho(m, rtTrim) || textOfParts(m.parts).trim() === rtTrim)
+        ) {
+          removed.add(i);
+          break;
+        }
+      }
+    }
+    if (removed.size === 0) return;
+    const next = buf.filter((_, i) => !removed.has(i));
+    const sessionsMap = { ...st.sessionsMap, [sessionPath]: next };
+    set(pathsEqual(sessionPath, st.currentSessionPath ?? '') ? { sessionsMap, messages: next } : { sessionsMap });
   },
 
   applyAgentEvent: (frame) => {
@@ -1944,6 +2105,16 @@ export const useApp = create<AppState>((set, get) => ({
       case 'agent_end': {
         procStreaming = false;
         procAborting = false;
+        // turn 边界收尾：清掉本轮可能残留的 echoPendingEnd（例如 message_end(user) 丢失），
+        // 避免后续 user message_end 正向 FIFO 误命中旧气泡；保留 awaitingEcho（queued 消息仍待回显）。
+        if (s.sessionsMap[rawTargetPath]?.some((m) => m.echoPendingEnd)) {
+          const buf = getBuf();
+          for (let i = 0; i < buf.length; i++) {
+            const m = buf[i];
+            if (m?.echoPendingEnd) buf[i] = { ...m, echoPendingEnd: false };
+          }
+          bufferTouched = true;
+        }
         // 后台会话回合完成 → 未读绿点；当前显示会话不标（用户正在看）
         if (!isDisplay) markUnread = true;
         break;
@@ -1951,7 +2122,37 @@ export const useApp = create<AppState>((set, get) => ({
       case 'message_start': {
         const msg = frame.message as AgentMessage;
         if (!msg) break;
-        if (msg.role === 'user') break; // user 消息由本地输入 push
+        if (msg.role === 'user') {
+          const parts = contentToParts(msg);
+          const ompUserText = textOfParts(parts);
+          const imgCount = countImageBlocks(msg.content);
+          const buf = getBuf();
+          let matchedIdx = -1;
+          for (let i = 0; i < buf.length; i++) {
+            const m = buf[i];
+            if (m && m.role === 'user' && m.awaitingEcho && isUserEcho(m, ompUserText)) {
+              matchedIdx = i;
+              break;
+            }
+          }
+          if (matchedIdx >= 0) {
+            buf[matchedIdx] = { ...buf[matchedIdx]!, awaitingEcho: false, echoPendingEnd: true };
+            bufferTouched = true;
+          } else if (parts.length > 0 || imgCount > 0) {
+            buf.push({
+              id: nid(),
+              role: 'user',
+              parts: parts.length > 0 ? parts : imagePlaceholderParts(imgCount),
+              streaming: false,
+              steered: Boolean((msg as { steering?: boolean }).steering),
+              timestamp: msg.timestamp ?? now,
+              awaitingEcho: false,
+              echoPendingEnd: true,
+            });
+            bufferTouched = true;
+          }
+          break;
+        }
         if (msg.role === 'toolResult') break; // 工具输出由 tool_execution_* 建折叠 ToolCard，这里跳过避免整段文本刷屏
         // omp 的系统通知（async-result 等）以 role='custom' 落地：不进气泡，
         // 只把后台 task job 的终态同步到子智能体面板（message_end 同样跳过）
@@ -2002,26 +2203,49 @@ export const useApp = create<AppState>((set, get) => ({
         const buf = getBuf();
         let matched = false;
         const ompUserText = msg.role === 'user' ? textOfParts(contentToParts(msg)) : '';
-        for (let i = buf.length - 1; i >= 0; i--) {
-          const m = buf[i];
-          if (m && m.role === msg.role && (m.streaming || (msg.role === 'user' && isUserEcho(m, ompUserText)))) {
-            const toolParts = m.parts.filter((p): p is ToolPart => p.kind === 'tool');
-            let parts = mergeContentAndTools(contentToParts(msg), toolParts);
-            if (parts.length === 0 && errorText) {
-              parts = [{ kind: 'text', text: `⚠️ **模型请求失败**\n\n${errorText}\n\n请检查模型是否可用（右上角切换模型），或查看 .temp/omp-stderr-*.log。` }];
+        const ompUserImgCount = msg.role === 'user' ? countImageBlocks(msg.content) : 0;
+        let matchIdx = -1;
+        if (msg.role === 'user') {
+          for (let i = 0; i < buf.length; i++) {
+            const m = buf[i];
+            if (
+              m && m.role === 'user' && m.echoPendingEnd
+              && (isUserEcho(m, ompUserText) || (ompUserText === '' && ompUserImgCount > 0 && !(m.attachments?.length)))
+            ) {
+              matchIdx = i;
+              break;
             }
-            buf[i] = {
-              ...m,
-              parts,
-              streaming: false,
-              usage: toUsage(msg),
-              error: errorText,
-              timestamp: m.timestamp ?? msg.timestamp ?? now,
-            };
-            matched = true;
-            bufferTouched = true;
-            break;
           }
+        }
+        if (matchIdx < 0) {
+          for (let i = buf.length - 1; i >= 0; i--) {
+            const m = buf[i];
+            if (m && m.role === msg.role && (m.streaming || (msg.role === 'user' && isUserEcho(m, ompUserText)))) {
+              matchIdx = i;
+              break;
+            }
+          }
+        }
+        if (matchIdx >= 0) {
+          const m = buf[matchIdx]!;
+          const toolParts = m.parts.filter((p): p is ToolPart => p.kind === 'tool');
+          let parts = mergeContentAndTools(contentToParts(msg), toolParts);
+          if (parts.length === 0 && errorText) {
+            parts = [{ kind: 'text', text: `⚠️ **模型请求失败**\n\n${errorText}\n\n请检查模型是否可用（右上角切换模型），或查看 .temp/omp-stderr-*.log。` }];
+          } else if (parts.length === 0 && msg.role === 'user' && ompUserImgCount > 0 && !(m.attachments?.length)) {
+            parts = imagePlaceholderParts(ompUserImgCount);
+          }
+          buf[matchIdx] = {
+            ...m,
+            parts,
+            streaming: false,
+            usage: toUsage(msg),
+            error: errorText,
+            timestamp: m.timestamp ?? msg.timestamp ?? now,
+            ...(msg.role === 'user' ? { awaitingEcho: false, echoPendingEnd: false } : {}),
+          };
+          matched = true;
+          bufferTouched = true;
         }
         // 兜底（2026-09-13）：正常流中 assistant 消息必有 message_start 建卡（streaming=true）。
         // 若 message_start 丢失/被跳过，这里原本会静默丢弃整条回复（最终回答直接消失）。
