@@ -32,6 +32,7 @@ import { TitleBar } from './components/TitleBar';
 import { TodoPanel } from './components/TodoPanel';
 import { JobPanel } from './components/JobPanel';
 import { DiffView } from './components/DiffView';
+import { PreviewPanel } from './components/PreviewPanel';
 import { SettingsPanel } from './components/SettingsPanel';
 import { AutomationPanel } from './components/AutomationPanel';
 import { RemoteFsModal } from './components/RemoteFsModal';
@@ -40,6 +41,7 @@ import { applySnapshotOnlinePaths } from './utils/remote-snapshot';
 import { cwdKey, makeWorkspaceId, basename, pathsEqual } from './utils/path-key';
 import { planWorkspaceReconcile } from './utils/workspace-reconcile';
 import { stripDataUrlPrefix } from './utils/image-data-url';
+import { PANEL_MIN_WIDTH, maxPanelWidth } from './utils/panel-width';
 import {
   TEMP_KEY_PREFIX,
   UNNAMED_SESSION,
@@ -55,6 +57,7 @@ export default function App(): React.ReactElement {
   const exited = useApp((s) => s.ompExited);
   const uiQueue = useApp((s) => s.uiQueue);
   const rightPanel = useApp((s) => s.rightPanel);
+  const rightPanelWidth = useApp((s) => s.rightPanelWidth);
   const mainView = useApp((s) => s.mainView);
   const toasts = useApp((s) => s.toasts);
 
@@ -85,10 +88,65 @@ export default function App(): React.ReactElement {
     useApp.getState().pushToast(text, level, opts);
   }, []);
 
-  const togglePanel = useCallback((panel: 'files' | 'todo' | 'diff' | 'jobs') => {
+  const togglePanel = useCallback((panel: 'files' | 'todo' | 'diff' | 'jobs' | 'preview') => {
     const st = useApp.getState();
     st.setState({ rightPanel: st.rightPanel === panel ? 'off' : panel });
   }, []);
+
+  /** 拖拽右栏左边界调整宽度：rAF 合并 mousemove，拖拽期间铺全屏透明遮罩防止预览 iframe 吞事件，松手落盘。 */
+  const startPanelResize = useCallback((e: React.MouseEvent) => {
+    e.preventDefault();
+    const startX = e.clientX;
+    const startW = useApp.getState().rightPanelWidth;
+    const maxW = maxPanelWidth();
+    let pending = Math.max(PANEL_MIN_WIDTH, Math.min(maxW, startW));
+    let raf = 0;
+
+    const shield = document.createElement('div');
+    shield.className = 'resize-shield';
+    document.body.appendChild(shield);
+
+    document.body.classList.add('is-resizing');
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+
+    const flush = (): void => {
+      raf = 0;
+      useApp.getState().setState({ rightPanelWidth: pending });
+    };
+    const onMove = (ev: MouseEvent): void => {
+      pending = Math.max(PANEL_MIN_WIDTH, Math.min(maxW, startW + (startX - ev.clientX)));
+      if (!raf) raf = window.requestAnimationFrame(flush);
+    };
+    const finish = (): void => {
+      if (raf) { window.cancelAnimationFrame(raf); raf = 0; }
+      document.removeEventListener('mousemove', onMove);
+      document.removeEventListener('mouseup', finish);
+      window.removeEventListener('blur', finish);
+      shield.remove();
+      document.body.classList.remove('is-resizing');
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+      useApp.getState().setRightPanelWidth(pending);
+    };
+
+    document.addEventListener('mousemove', onMove);
+    document.addEventListener('mouseup', finish);
+    window.addEventListener('blur', finish);
+  }, []);
+
+  // 窗口尺寸变化 / 面板开关时，将右栏宽度夹回合法范围，保证主区至少 MAIN_MIN_WIDTH
+  useEffect(() => {
+    const syncWidth = (): void => {
+      const st = useApp.getState();
+      if (st.rightPanel === 'off') return;
+      const max = maxPanelWidth();
+      if (st.rightPanelWidth > max) st.setRightPanelWidth(max);
+    };
+    window.addEventListener('resize', syncWidth);
+    syncWidth();
+    return () => window.removeEventListener('resize', syncWidth);
+  }, [rightPanel]);
 
   /** 刷新某会话进程的状态栏（model/thinkingLevel/contextUsage 等）。
    *  多进程下这些是 per-session 的，所以必须带 sessionPath 路由。 */
@@ -1822,6 +1880,26 @@ export default function App(): React.ReactElement {
     const offSessChanged = window.omp.onRemoteSessionsChanged?.(() => {
       void refreshSessions();
     });
+    const promptRefreshTimers = new Set<ReturnType<typeof setTimeout>>();
+    const offRemotePrompt = window.omp.onRemotePromptSent?.((ev) => {
+      const st = useApp.getState();
+      const targetKey =
+        st.currentSessionPath && pathsEqual(st.currentSessionPath, ev.sessionPath)
+          ? st.currentSessionPath
+          : ev.sessionPath;
+      if (ev.cwd) st.upsertSessionPlaceholder(targetKey, ev.cwd);
+      st.setProcState(targetKey, { status: 'online' });
+      st.appendUserMessage(
+        ev.message,
+        { steered: ev.mode === 'steer', queued: ev.mode === 'follow_up' },
+        targetKey,
+      );
+      const timer = setTimeout(() => {
+        promptRefreshTimers.delete(timer);
+        void refreshSessions();
+      }, 1000);
+      promptRefreshTimers.add(timer);
+    });
     const offBridgeSync = registerBridgeSnapshotHook({
       onApplySnapshot: (snap) => {
         const st = useApp.getState();
@@ -1858,6 +1936,9 @@ export default function App(): React.ReactElement {
       offUiResolved?.();
       offWsChanged?.();
       offSessChanged?.();
+      offRemotePrompt?.();
+      for (const t of promptRefreshTimers) clearTimeout(t);
+      promptRefreshTimers.clear();
       offBridgeSync();
     };
   }, [loadAndReconcileWorkspaces, refreshSessions, refreshState, refreshCommands, pushToast]);
@@ -2332,6 +2413,13 @@ export default function App(): React.ReactElement {
             >
               <Icon name="robot" size={16} />
             </button>
+            <button
+              className={`icon-btn desktop-panel-btn ${rightPanel === 'preview' ? 'active' : ''}`}
+              onClick={() => togglePanel('preview')}
+              title="预览（HTML / 图片 / Markdown / 文本）"
+            >
+              <Icon name="file" size={16} />
+            </button>
             <div className="mobile-more-wrap" ref={mobileMoreRef}>
               <button
                 type="button"
@@ -2384,6 +2472,16 @@ export default function App(): React.ReactElement {
                     <span>子智能体</span>
                     {rightPanel === 'jobs' && <span className="mobile-more-dot" />}
                   </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    className={`mobile-more-item ${rightPanel === 'preview' ? 'active' : ''}`}
+                    onClick={() => { setMobileMoreOpen(false); togglePanel('preview'); }}
+                  >
+                    <Icon name="file" size={15} />
+                    <span>预览</span>
+                    {rightPanel === 'preview' && <span className="mobile-more-dot" />}
+                  </button>
                   <div className="mobile-more-sep" />
                   <button
                     type="button"
@@ -2419,14 +2517,24 @@ export default function App(): React.ReactElement {
         )}
       </div>
 
-      {/* 右栏面板 */}
+      {/* 右栏面板：左边界可拖拽调宽 */}
       {rightPanel !== 'off' && (
-        <div className="right-panel">
+        <div
+          className="right-panel-resizer"
+          onMouseDown={startPanelResize}
+          title="拖动调整右栏宽度"
+          role="separator"
+          aria-orientation="vertical"
+        />
+      )}
+      {rightPanel !== 'off' && (
+        <div className="right-panel" style={{ width: rightPanelWidth }}>
           <div className="mobile-panel-bar">
             <span>
               {rightPanel === 'files' ? '文件树'
                 : rightPanel === 'todo' ? 'Todo 列表'
                 : rightPanel === 'diff' ? 'Diff 视图'
+                : rightPanel === 'preview' ? '预览'
                 : '子智能体'}
             </span>
             <button
@@ -2445,6 +2553,7 @@ export default function App(): React.ReactElement {
           {rightPanel === 'todo' && <TodoPanel />}
           {rightPanel === 'diff' && <DiffPanel />}
           {rightPanel === 'jobs' && <JobPanel />}
+          {rightPanel === 'preview' && <PreviewPanel />}
         </div>
       )}
       </div>

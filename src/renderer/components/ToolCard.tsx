@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
-import type { ToolPart } from '../store';
+import { useApp, type ToolPart } from '../store';
 import { DiffView, extractDiff } from './DiffView';
+import { isPreviewable } from '../../shared/preview-files';
 
 // 工具结果预览的最大字符数，超过则截断，避免超大结果（如整文件内容）撑爆 DOM 导致卡顿（issue 15）
 const MAX_TOOL_PREVIEW = 20000;
@@ -57,6 +58,17 @@ export const ToolCard = React.memo(function ToolCard({ tool }: { tool: ToolPart 
   // 头部摘要做中间截断 + CSS 单行省略号兜底，防止长路径/URL 挤压工具名
   const summary = summaryOf(tool) ? truncateMiddle(summaryOf(tool)) : '';
 
+  // write/edit 产出且扩展名可预览 → 头部提供「预览」入口
+  const setPreviewPath = useApp((s) => s.setPreviewPath);
+  const argsObj: Record<string, unknown> =
+    typeof tool.args === 'object' && tool.args !== null ? (tool.args as Record<string, unknown>) : {};
+  const touchedPath = String(argsObj.path ?? argsObj.file ?? '').trim();
+  const toolLower = tool.toolName.toLowerCase();
+  const previewTarget =
+    (toolLower === 'write' || toolLower === 'edit') && tool.status !== 'error' && isPreviewable(touchedPath)
+      ? touchedPath
+      : '';
+
   return (
     <div className="tool-card">
       <div className="tool-head" onClick={() => setOpen((o) => !o)}>
@@ -66,6 +78,19 @@ export const ToolCard = React.memo(function ToolCard({ tool }: { tool: ToolPart 
           {tool.status === 'running' ? '运行中' : tool.status === 'done' ? '完成' : '失败'}
         </span>
         {summary && <span className="tool-summary">{summary}</span>}
+        {previewTarget && (
+          <button
+            type="button"
+            className="btn tool-preview-btn"
+            onClick={(e) => {
+              e.stopPropagation();
+              setPreviewPath(previewTarget);
+            }}
+            title={`在右栏预览：${previewTarget}`}
+          >
+            预览
+          </button>
+        )}
       </div>
       {open && (
         <div className="tool-body">

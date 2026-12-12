@@ -6,6 +6,7 @@ import { useApp, isImageFile, type ChatMessage, type MessagePart, type TextPart 
 import { ToolCard } from './ToolCard';
 import { Icon } from './Icon';
 import { Minimap } from './Minimap';
+import { isPreviewable, previewFileName } from '../../shared/preview-files';
 import {
   computeTurnStats,
   formatTurnSummary,
@@ -328,6 +329,29 @@ function useThrottledValue<T>(value: T, intervalMs: number): T {
   return rendered;
 }
 
+/** 流式期间为折叠摘要行提炼实时进度（运行中工具名 / 累计思考字数 / 最近完成工具），折叠态也一眼可见进度。 */
+function liveFoldStatus(folded: MessagePart[]): string {
+  if (folded.length === 0) return '思考中…';
+  for (let i = folded.length - 1; i >= 0; i -= 1) {
+    const p = folded[i];
+    if (p && p.kind === 'tool' && p.status === 'running') {
+      return `正在执行 ${p.toolName}`;
+    }
+  }
+  const last = folded[folded.length - 1];
+  if (last?.kind === 'thinking') {
+    let thinkingChars = 0;
+    for (const p of folded) {
+      if (p.kind === 'thinking') thinkingChars += p.text.length;
+    }
+    return `思考中 (${thinkingChars.toLocaleString()} 字)`;
+  }
+  if (last?.kind === 'tool') {
+    return `已完成 ${last.toolName}，继续推理中…`;
+  }
+  return '处理中…';
+}
+
 /** 一个回合的 assistant 部分 —— 用户视角的「一个回答」。
  *
  *  渲染结构严格为：**一行**「思考过程」折叠条 → 详细最终回复。
@@ -342,10 +366,32 @@ const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMe
   const throttledReply = useThrottledValue(reply, streaming ? 300 : 0);
   const shownReply = streaming ? throttledReply : reply;
   const summary = formatTurnSummary(computeTurnStats(msgs));
+  const liveHint = streaming ? liveFoldStatus(folded) : '';
   const error = msgs.find((m) => m.error)?.error;
   // 折叠体内大回合可达数百个 ToolCard —— 折叠状态下不挂载（`<details>` 的 children 仍会进 DOM），
   // 展开才渲染，避免「打开会话把几百张工具卡全建出来」的卡顿。
   const [open, setOpen] = useState(false);
+
+  // 本轮 write/edit 产出的可预览文件（排除失败工具）：将预览入口提到折叠条外
+  const setPreviewPath = useApp((s) => s.setPreviewPath);
+  const producedFiles = useMemo(() => {
+    const seen = new Set<string>();
+    const out: string[] = [];
+    for (const m of msgs) {
+      for (const p of m.parts) {
+        if (p.kind !== 'tool' || p.status === 'error') continue;
+        const name = p.toolName.toLowerCase();
+        if (name !== 'write' && name !== 'edit') continue;
+        const a = typeof p.args === 'object' && p.args !== null ? (p.args as Record<string, unknown>) : {};
+        const filePath = String(a.path ?? a.file ?? '').trim();
+        if (filePath && isPreviewable(filePath) && !seen.has(filePath)) {
+          seen.add(filePath);
+          out.push(filePath);
+        }
+      }
+    }
+    return out;
+  }, [msgs]);
   return (
     <div
       className="message assistant"
@@ -361,7 +407,7 @@ const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMe
             className="thinking narration"
             onToggle={(e) => setOpen(e.currentTarget.open)}
           >
-            <summary>{summary}</summary>
+            <summary>{streaming ? '⏳ ' : ''}{summary}{liveHint ? ` · ${liveHint}` : ''}</summary>
             {open && (
               <div className="thinking-body markdown">
                 {folded.map((p, i) => {
@@ -378,6 +424,22 @@ const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMe
           </details>
         )}
         <TextParts parts={shownReply} />
+        {!streaming && producedFiles.length > 0 && (
+          <div className="turn-files">
+            <span className="turn-files-label">本轮生成 {producedFiles.length} 个文件</span>
+            {producedFiles.map((p) => (
+              <button
+                key={p}
+                type="button"
+                className="turn-file-btn"
+                onClick={() => setPreviewPath(p)}
+                title={`在右栏预览：${p}`}
+              >
+                📄 {previewFileName(p)} · 预览
+              </button>
+            ))}
+          </div>
+        )}
         {streaming && <span style={{ color: 'var(--text-faint)' }}>▍</span>}
       </div>
     </div>

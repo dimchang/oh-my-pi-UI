@@ -3,6 +3,9 @@ import { useApp, connTone, connDetail, connStuckMinutes } from '../store';
 import { rpc } from '../rpc-client';
 import { Icon } from './Icon';
 
+/** 暂时隐藏 Fast/Slow 状态栏按钮（部分场景下会错位，待后续定位布局后再恢复） */
+const SHOW_FAST_SLOW_TOGGLES = false;
+
 export const StatusBar: React.FC = () => {
   const usage = useApp((s) => s.contextUsage);
   const stats = useApp((s) => s.sessionStats);
@@ -58,18 +61,18 @@ export const StatusBar: React.FC = () => {
         {statusText}
       </span>
       {currentWorkspace && (
-        <span className="status-item status-workspace" title={currentWorkspace.cwd}>
+        <span className="status-item status-workspace status-item--shrink" title={currentWorkspace.cwd}>
           <Icon name="folder" size={14} />
-          {currentWorkspace.displayName}
+          <span className="status-item-text">{currentWorkspace.displayName}</span>
         </span>
       )}
       {model && (
-        <span className="status-item" title={model.id}>
-          {model.name ?? model.id} · {model.provider}
+        <span className="status-item status-item--shrink" title={model.id}>
+          <span className="status-item-text">{model.name ?? model.id} · {model.provider}</span>
         </span>
       )}
       {thinkingLabel && <span className="status-item">思考: {thinkingLabel}</span>}
-      {(fastModeEnabled !== undefined || fastModeActive) && (
+      {SHOW_FAST_SLOW_TOGGLES && (fastModeEnabled !== undefined || fastModeActive) && (
         <button
           type="button"
           className={`status-pill-btn${fastModeActive || fastModeEnabled ? ' active' : ''}`}
@@ -79,7 +82,7 @@ export const StatusBar: React.FC = () => {
           ⚡ Fast
         </button>
       )}
-      {slowModeSupported && (
+      {SHOW_FAST_SLOW_TOGGLES && slowModeSupported && (
         <button
           type="button"
           className={`status-pill-btn${slowModeEnabled ? ' active' : ''}`}

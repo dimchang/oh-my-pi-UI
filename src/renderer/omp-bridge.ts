@@ -667,6 +667,13 @@ export function ensureOmpBridge(): void {
     },
     showSaveDialog: async () => null,
     listFiles: (dirPath) => invokeChannel(IPC.ListFiles, [dirPath]),
+    readFilePreview: async (filePath) => ({
+      ok: false,
+      kind: 'binary',
+      name: filePath.split(/[\\/]/).pop() || filePath,
+      path: filePath,
+      error: '远程/移动端模式暂不支持本地文件预览，请在 PC 端打开',
+    }),
 
     onEvent: (cb) => subscribeChannel<OmpFrame & { __sessionPath?: string }>(IPC.RpcEvent, cb),
     onReady: (cb) => subscribeChannel<string>(IPC.RpcReady, cb),
@@ -815,6 +822,7 @@ export function ensureOmpBridge(): void {
     onRemoteUiResolved: (cb) => subscribeChannel(IPC.RemoteUiResolved, cb),
     onRemoteWorkspacesChanged: (cb) => subscribeChannel(IPC.RemoteWorkspacesChanged, cb),
     onRemoteSessionsChanged: (cb) => subscribeChannel(IPC.RemoteSessionsChanged, cb),
+    onRemotePromptSent: (cb) => subscribeChannel(IPC.RemotePromptSent, cb),
   };
 
   window.omp = api;

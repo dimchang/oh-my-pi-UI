@@ -6,9 +6,9 @@
 
 import type { FileEntry, WorkspacesFile } from './ipc-channels';
 
-export type EndpointKind = 'lan' | 'tailscale';
+export type EndpointKind = 'localhost' | 'lan' | 'tailscale';
 export type EndpointTlsMode = 'pinned' | 'system_ca';
-export type RemoteBindMode = 'tailscale-only' | 'lan-and-tailscale';
+export type RemoteBindMode = 'localhost-only' | 'tailscale-only' | 'lan-and-tailscale';
 
 export interface EndpointSpec {
   origin: string;
@@ -47,15 +47,25 @@ export interface RemoteConfig {
   serverId: string;
 }
 
+export type RemoteClientPlatform = 'android' | 'web' | 'plugin';
+
 export interface RemoteDeviceInfo {
   id: string;
   name: string;
-  platform: 'android' | 'web';
+  platform: RemoteClientPlatform;
   createdAt: number;
   expiresAt: number;
   lastSeenAt: number;
   lastIp: string;
   online: boolean;
+}
+
+/** 远程/插件客户端发起 prompt / steer / follow_up 成功后向桌面端同步用户消息气泡。 */
+export interface RemotePromptSentPayload {
+  sessionPath: string;
+  cwd: string;
+  message: string;
+  mode: 'prompt' | 'steer' | 'follow_up';
 }
 
 export interface RemoteInterfaceCandidate {
@@ -80,13 +90,28 @@ export interface RemoteStatusSnapshot {
   bindMode: RemoteBindMode;
   listeningAddresses: string[];
   endpoints: EndpointSpec[];
+  /** 本机标准 HTTP MCP 端口（与远程服务同启同停，仅监听 127.0.0.1） */
+  mcpPort?: number;
+  /** 本机标准 HTTP MCP 端点 URL（如 http://127.0.0.1:17581/mcp） */
+  mcpUrl?: string;
+  /** 本机 HTTP MCP 启动失败原因（仅在回退端口也无法监听时有值） */
+  mcpError?: string;
   certPin: string;
   certMode: 'self-signed' | 'custom';
   onlineCount: number;
   devices: RemoteDeviceInfo[];
   candidates: RemoteInterfaceCandidate[];
+  /** 非致命降级提示（例如 Tailscale 暂未连接、当前仅监听本机 127.0.0.1） */
+  lastWarning?: string;
   lastError?: string;
   config: RemoteConfig;
+}
+
+/** 一次性展示的外部智能体 / MCP 访问令牌（服务端磁盘仅存 SHA-256 哈希）。 */
+export interface RemotePluginTokenResult {
+  device: RemoteDeviceInfo;
+  deviceToken: string;
+  mcpUrl?: string;
 }
 
 export interface PendingUiItem {

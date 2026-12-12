@@ -6,7 +6,7 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import { IPC, type OmpApi, type FileEntry, type PickedFile, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type CustomCssConfig, type AutomationsFile, type AutomationTask, type AutomationRun, type WecomBridgeConfig, type WecomBridgeStatus } from '../src/shared/ipc-channels';
 // 审查 P1 修复：下方 api 签名引用了这三个类型，缺导入会让 typecheck 全程红着
 import type { RpcCommand, OmpFrame, ModelInfo } from '../src/shared/rpc-types';
-import type { RemoteConfig, RemoteStatusSnapshot } from '../src/shared/remote-types';
+import type { RemoteConfig, RemotePromptSentPayload, RemoteStatusSnapshot } from '../src/shared/remote-types';
 
 function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
   const listener = (_e: IpcRendererEvent, payload: T) => cb(payload);
@@ -34,6 +34,8 @@ const api: OmpApi = {
   getOmpInfo: () => ipcRenderer.invoke(IPC.GetOmpInfo),
   openExternal: (url: string) => ipcRenderer.invoke(IPC.OpenExternal, url),
   openPath: (dirPath: string) => ipcRenderer.invoke(IPC.OpenPath, dirPath),
+  readFilePreview: (filePath: string, baseDir?: string) =>
+    ipcRenderer.invoke(IPC.ReadFilePreview, filePath, baseDir),
   openInBrowser: (browser, url) => ipcRenderer.invoke(IPC.OpenInBrowser, browser, url),
   copyText: (text: string) => ipcRenderer.invoke(IPC.ClipboardWriteText, text),
   showItemInFolder: (fullPath: string) => ipcRenderer.invoke(IPC.ShowItemInFolder, fullPath),
@@ -131,6 +133,8 @@ const api: OmpApi = {
   getRemoteStatus: () => ipcRenderer.invoke(IPC.RemoteGetStatus),
   saveRemoteConfig: (patch: Partial<RemoteConfig>) => ipcRenderer.invoke(IPC.RemoteSaveConfig, patch),
   createRemotePairing: () => ipcRenderer.invoke(IPC.RemoteCreatePairing),
+  createRemotePluginToken: (deviceName?: string) =>
+    ipcRenderer.invoke(IPC.RemoteCreatePluginToken, deviceName),
   revokeRemoteDevice: (deviceId: string) => ipcRenderer.invoke(IPC.RemoteRevokeDevice, deviceId),
   revokeAllRemoteDevices: () => ipcRenderer.invoke(IPC.RemoteRevokeAllDevices),
   regenerateRemoteCert: () => ipcRenderer.invoke(IPC.RemoteRegenerateCert),
@@ -145,6 +149,8 @@ const api: OmpApi = {
   onRemoteWorkspacesChanged: (cb: (payload: { version: number }) => void) =>
     subscribe<{ version: number }>(IPC.RemoteWorkspacesChanged, cb),
   onRemoteSessionsChanged: (cb: () => void) => subscribe<void>(IPC.RemoteSessionsChanged, cb),
+  onRemotePromptSent: (cb: (payload: RemotePromptSentPayload) => void) =>
+    subscribe<RemotePromptSentPayload>(IPC.RemotePromptSent, cb),
 };
 
 contextBridge.exposeInMainWorld('omp', api);

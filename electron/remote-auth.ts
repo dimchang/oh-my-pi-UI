@@ -24,9 +24,19 @@ import {
   X509CertificateGenerator,
 } from '@peculiar/x509';
 import type {
+  RemoteBindMode,
+  RemoteClientPlatform,
   RemoteConfig,
   RemoteDeviceInfo,
 } from '../src/shared/remote-types';
+
+const VALID_BIND_MODES = new Set<RemoteBindMode>(['localhost-only', 'tailscale-only', 'lan-and-tailscale']);
+
+function normalizeBindMode(raw: unknown, fallback: RemoteBindMode): RemoteBindMode {
+  return typeof raw === 'string' && VALID_BIND_MODES.has(raw as RemoteBindMode)
+    ? (raw as RemoteBindMode)
+    : fallback;
+}
 
 const DEFAULT_PORT = 17580;
 const PAIR_TTL_MS = 60_000;
@@ -40,7 +50,7 @@ const CERT_VALID_DAYS = 3650;
 export interface StoredDeviceRecord {
   id: string;
   name: string;
-  platform: 'android' | 'web';
+  platform: RemoteClientPlatform;
   tokenHash: string;
   graceTokenHash?: string;
   graceUntil?: number;
@@ -147,7 +157,7 @@ export class RemoteAuthManager {
       this.config = {
         enabled: Boolean(parsed.enabled),
         port: Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535 ? portNum : def.port,
-        bindMode: parsed.bindMode === 'lan-and-tailscale' ? 'lan-and-tailscale' : 'tailscale-only',
+        bindMode: normalizeBindMode(parsed.bindMode, 'tailscale-only'),
         selectedLanIp: typeof parsed.selectedLanIp === 'string' && parsed.selectedLanIp ? parsed.selectedLanIp : undefined,
         selectedTailscaleIp:
           typeof parsed.selectedTailscaleIp === 'string' && parsed.selectedTailscaleIp
@@ -192,10 +202,7 @@ export class RemoteAuthManager {
       ...cur,
       ...patch,
       port: Number.isInteger(portNum) && portNum >= 1024 && portNum <= 65535 ? portNum : cur.port,
-      bindMode:
-        patch.bindMode === 'lan-and-tailscale' || patch.bindMode === 'tailscale-only'
-          ? patch.bindMode
-          : cur.bindMode,
+      bindMode: normalizeBindMode(patch.bindMode, cur.bindMode),
       serverId: cur.serverId,
     };
     if (patch.customCert === undefined && 'customCert' in patch) {
@@ -405,7 +412,7 @@ export class RemoteAuthManager {
   async redeemPairToken(
     pairToken: string,
     deviceName: string,
-    platform: 'android' | 'web',
+    platform: RemoteClientPlatform,
     remoteIp: string,
   ): Promise<{ device: StoredDeviceRecord; deviceToken: string }> {
     const now = this.nowFn();
@@ -429,7 +436,9 @@ export class RemoteAuthManager {
     this.pairLockedUntil = 0;
 
     const deviceToken = crypto.randomBytes(32).toString('hex');
-    const cleanName = (deviceName || (platform === 'android' ? 'Android 设备' : '手机浏览器')).trim().slice(0, 64);
+    const defaultName =
+      platform === 'android' ? 'Android 设备' : platform === 'plugin' ? '外部插件' : '手机浏览器';
+    const cleanName = (deviceName || defaultName).trim().slice(0, 64);
     const record: StoredDeviceRecord = {
       id: `dev-${crypto.randomUUID()}`,
       name: cleanName,
@@ -443,6 +452,45 @@ export class RemoteAuthManager {
     this.devices.push(record);
     await this.saveDevices();
     return { device: record, deviceToken };
+  }
+
+  /**
+   * 为本机外部智能体 / MCP 客户端签发 90 天滑动有效访问令牌（支持轮换）。
+   * 磁盘仅保存 token 的 SHA-256 哈希；明文仅在创建时返回一次，且可在已配对设备列表中独立吊销。
+   */
+  async createPluginToken(
+    deviceName = 'Antigravity',
+    remoteIp = '127.0.0.1',
+  ): Promise<{ device: RemoteDeviceInfo; deviceToken: string }> {
+    await this.init();
+    const now = this.nowFn();
+    const deviceToken = crypto.randomBytes(32).toString('hex');
+    const cleanName = (deviceName || '外部智能体').trim().slice(0, 64) || '外部智能体';
+    const record: StoredDeviceRecord = {
+      id: `dev-${crypto.randomUUID()}`,
+      name: cleanName,
+      platform: 'plugin',
+      tokenHash: sha256Hex(deviceToken),
+      createdAt: now,
+      expiresAt: now + DEVICE_TOKEN_TTL_MS,
+      lastSeenAt: now,
+      lastIp: remoteIp,
+    };
+    this.devices.push(record);
+    await this.saveDevices();
+    return {
+      device: {
+        id: record.id,
+        name: record.name,
+        platform: record.platform,
+        createdAt: record.createdAt,
+        expiresAt: record.expiresAt,
+        lastSeenAt: record.lastSeenAt,
+        lastIp: record.lastIp,
+        online: false,
+      },
+      deviceToken,
+    };
   }
 
   private recordPairFail(now: number): void {

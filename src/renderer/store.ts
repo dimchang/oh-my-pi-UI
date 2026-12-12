@@ -19,6 +19,7 @@ import type {
   TodoItem,
 } from '../shared/rpc-types';
 import type { SessionSummary, Workspace, WorkspacesFile, ApprovalMode, AcquireOptions, AppearanceConfig, HookFileConfig, CustomCssConfig, AutomationTask, SessionTailInfo } from '../shared/ipc-channels';
+import { clampPanelWidth } from './utils/panel-width';
 import type { RemoteStatusSnapshot } from '../shared/remote-types';
 export type { SessionTailInfo } from '../shared/ipc-channels';
 import type { SkillInfo } from '../shared/ipc-channels';
@@ -326,8 +327,16 @@ interface AppState {
   sessionStats?: { totalTokens?: number; totalCost?: number; messageCount?: number };
   /** 右栏 Diff 面板内容：从 tool_execution_end 结果中提取的 unified diff 列表。 */
   diffs: Array<{ toolName: string; diff: string }>;
-  /** 右栏标签：off|files|diff|todo|jobs */
-  rightPanel: 'off' | 'files' | 'todo' | 'diff' | 'jobs';
+  /** 右栏标签：off|files|diff|todo|jobs|preview */
+  rightPanel: 'off' | 'files' | 'todo' | 'diff' | 'jobs' | 'preview';
+  /** 预览面板当前展示的文件路径（可为相对路径，配合 previewBaseDir 解析） */
+  previewPath: string | null;
+  /** 解析相对 previewPath 时的工作目录基准 */
+  previewBaseDir: string | null;
+  setPreviewPath(p: string | null, baseDir?: string | null): void;
+  /** 右栏宽度（px）：可由分隔条拖拽调整，持久化到 localStorage */
+  rightPanelWidth: number;
+  setRightPanelWidth(w: number): void;
   /** 主工作区视图：chat=对话，skills=技能/插件面板，automation=定时任务面板 */
   mainView: 'chat' | 'skills' | 'automation';
   setMainView(v: 'chat' | 'skills' | 'automation'): void;
@@ -1051,6 +1060,14 @@ export const useApp = create<AppState>((set, get) => ({
   retryStartedAt: 0,
   compactionInfo: '',
   rightPanel: 'off',
+  previewPath: null,
+  previewBaseDir: null,
+  rightPanelWidth: (() => {
+    try {
+      const v = Number(localStorage.getItem('omp-ui:rightPanelWidth'));
+      return Number.isFinite(v) && v >= 240 ? v : 280;
+    } catch { return 280; }
+  })(),
   diffs: [],
   mainView: 'chat',
   automations: [],
@@ -1069,6 +1086,26 @@ export const useApp = create<AppState>((set, get) => ({
 
   setReady: (v) => set({ ready: v }),
   setMainView: (v) => set({ mainView: v }),
+  setPreviewPath: (p, baseDir) => {
+    if (!p) {
+      set({ previewPath: null, previewBaseDir: null });
+      return;
+    }
+    const st = get();
+    const resolvedBase =
+      baseDir !== undefined
+        ? baseDir
+        : (st.sessions.find((x) => pathsEqual(x.path, st.currentSessionPath ?? ''))?.cwd ??
+          st.currentWorkspace()?.cwd ??
+          st.ompCwd ??
+          null);
+    set({ previewPath: p, previewBaseDir: resolvedBase, rightPanel: 'preview' });
+  },
+  setRightPanelWidth: (w) => {
+    const clamped = clampPanelWidth(w);
+    set({ rightPanelWidth: clamped });
+    try { localStorage.setItem('omp-ui:rightPanelWidth', String(clamped)); } catch { /* 忽略隐私模式写入失败 */ }
+  },
   setAutomations: (tasks) => set({ automations: tasks }),
   setSettingsOpen: (v) => set({ settingsOpen: v }),
   setSettingsTab: (tab) => set({ settingsTab: tab }),

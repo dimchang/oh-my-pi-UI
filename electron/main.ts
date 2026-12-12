@@ -36,9 +36,11 @@ import { FeishuBridge } from './feishu-bridge';
 import { OmpBackendService, WorkspacesConflictError } from './backend-service';
 import { RemoteAuthManager } from './remote-auth';
 import { RemoteServer } from './remote-server';
-import { IPC, type WecomBridgeConfig, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type HookFileConfig, type HookFileInfo, type CustomCssConfig, type AutomationsFile, type AutomationRun } from '../src/shared/ipc-channels';
+import { AgentMcpBridge, deriveLocalMcpPort } from './agent-mcp-bridge';
+import { IPC, type WecomBridgeConfig, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type HookFileConfig, type HookFileInfo, type CustomCssConfig, type AutomationsFile, type AutomationRun, type FilePreview } from '../src/shared/ipc-channels';
+import { classifyPreviewKind, PREVIEW_MAX_BYTES } from '../src/shared/preview-files';
 import type { RpcCommand, ModelInfo } from '../src/shared/rpc-types';
-import type { RemoteConfig, RemoteEventEnvelope } from '../src/shared/remote-types';
+import type { RemoteConfig, RemoteEventEnvelope, RemoteStatusSnapshot } from '../src/shared/remote-types';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -110,6 +112,8 @@ let pool: OmpProcessPool | null = null;
 let backendService: OmpBackendService | null = null;
 let remoteAuth: RemoteAuthManager | null = null;
 let remoteServer: RemoteServer | null = null;
+let agentMcpBridge: AgentMcpBridge | null = null;
+let mcpLastError: string | undefined;
 let tray: Tray | null = null;
 let powerSaveId: number | null = null;
 let forceQuit = false;
@@ -258,7 +262,9 @@ function resolveWindowIcon(): string | undefined {
 function createWindow(): void {
   const icon = resolveWindowIcon();
   mainWindow = new BrowserWindow({
-    width: 1280, height: 840, minWidth: 900, minHeight: 600,
+    // minWidth 1000：侧栏 268 + 主区最小 480 + 右栏最小 240 + 分隔条 10 ≈ 998
+    width: 1280, height: 840, minWidth: 1000, minHeight: 600,
+    show: false,
     backgroundColor: '#0d1117', title: 'OMP — Codex',
     ...(icon ? { icon } : {}),
     frame: !USE_CUSTOM_TITLE_BAR,
@@ -272,7 +278,24 @@ function createWindow(): void {
       sandbox: false,
     },
   });
-  mainWindow.on('closed', () => { mainWindow = null; appendDiag('window closed'); });
+  const showFallbackTimer = setTimeout(() => {
+    if (mainWindow && !mainWindow.isDestroyed() && !mainWindow.isVisible()) {
+      appendDiag('[window] ready-to-show timeout (6s), forcing show()');
+      mainWindow.show();
+    }
+  }, 6000);
+  mainWindow.once('ready-to-show', () => {
+    clearTimeout(showFallbackTimer);
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.show();
+      mainWindow.focus();
+    }
+  });
+  mainWindow.on('closed', () => {
+    clearTimeout(showFallbackTimer);
+    mainWindow = null;
+    appendDiag('window closed');
+  });
   // 任务栏闪动（0.5.23）：用户切回窗口（聚焦）或隐藏到托盘即停止闪动
   mainWindow.on('focus', () => { try { mainWindow?.flashFrame(false); } catch { /* 忽略 */ } });
   mainWindow.on('hide', () => { try { mainWindow?.flashFrame(false); } catch { /* 忽略 */ } });
@@ -546,6 +569,49 @@ function resizeImageWithNativeImage(bytes: Buffer, ext: string): { data: Buffer;
   return { data: bytes, ext };
 }
 
+function enrichRemoteStatus(snap: RemoteStatusSnapshot): RemoteStatusSnapshot {
+  if (agentMcpBridge?.isRunning()) {
+    return {
+      ...snap,
+      mcpPort: agentMcpBridge.getPort(),
+      mcpUrl: agentMcpBridge.getMcpUrl(),
+      mcpError: undefined,
+    };
+  }
+  return mcpLastError ? { ...snap, mcpError: mcpLastError } : snap;
+}
+
+async function syncMcpBridgeWithRemote(): Promise<void> {
+  if (!agentMcpBridge || !remoteServer || !remoteAuth) return;
+  if (remoteServer.isRunning()) {
+    const basePort = remoteServer.getBoundPorts()[0]?.port ?? remoteAuth.getConfigSync().port;
+    const mcpPort = deriveLocalMcpPort(basePort);
+    mcpLastError = undefined;
+    try {
+      await agentMcpBridge.start(mcpPort);
+    } catch (e) {
+      const code = (e as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'EADDRINUSE' && mcpPort !== 0) {
+        appendDiag(`[mcp-bridge] port 127.0.0.1:${mcpPort} in use, falling back to ephemeral port`);
+        try {
+          const actual = await agentMcpBridge.start(0);
+          appendDiag(`[mcp-bridge] fallback listening on http://127.0.0.1:${actual}/mcp`);
+          return;
+        } catch (fallbackErr) {
+          mcpLastError = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
+          appendDiag(`[mcp-bridge] fallback start failed: ${mcpLastError}`);
+          return;
+        }
+      }
+      mcpLastError = e instanceof Error ? e.message : String(e);
+      appendDiag(`[mcp-bridge] start on 127.0.0.1:${mcpPort} failed: ${mcpLastError}`);
+    }
+  } else {
+    mcpLastError = undefined;
+    await agentMcpBridge.stop().catch(() => undefined);
+  }
+}
+
 function registerIpc(): void {
   const svc = (): OmpBackendService => {
     if (!backendService) throw new Error('backendService not initialized');
@@ -606,6 +672,55 @@ function registerIpc(): void {
     if (!dirPath || typeof dirPath !== 'string') throw new Error('路径为空');
     const res = await shell.openPath(path.normalize(dirPath));
     if (res) throw new Error(res);
+  });
+  // 应用内文件预览（仅桌面端，不加入 REMOTE_ALLOWED_CHANNELS）：按共享扩展名表分类，上限 8MB。
+  // 支持传入 baseDir 解析工具参数里的相对路径（如 write/edit 产出的相对文件路径）。
+  ipcMain.handle(IPC.ReadFilePreview, async (_e, filePath: string, baseDir?: string): Promise<FilePreview> => {
+    const raw = String(filePath || '').trim();
+    const base = typeof baseDir === 'string' && baseDir.trim() ? baseDir.trim() : '';
+    const full = !raw
+      ? ''
+      : path.isAbsolute(raw)
+        ? path.resolve(raw)
+        : base
+          ? path.resolve(base, raw)
+          : path.resolve(raw);
+    const name = full ? path.basename(full) : '';
+    const fail = (error: string, extra?: Partial<FilePreview>): FilePreview => ({
+      ok: false, kind: 'binary', name, path: full, ...extra, error,
+    });
+    if (!full) return fail('文件路径为空');
+    try {
+      const st = await fs.promises.stat(full);
+      if (!st.isFile()) return fail('目标不是文件');
+      if (st.size > PREVIEW_MAX_BYTES) return fail('文件超过 8MB，暂不支持预览', { size: st.size });
+      const { kind, mime, ext } = classifyPreviewKind(full);
+      if (kind === 'image' && mime) {
+        const buf = await fs.promises.readFile(full);
+        return {
+          ok: true,
+          kind: 'image',
+          name,
+          path: full,
+          size: st.size,
+          mime,
+          dataUrl: `data:${mime};base64,${buf.toString('base64')}`,
+        };
+      }
+      if (kind === 'html' || kind === 'markdown' || kind === 'text') {
+        return {
+          ok: true,
+          kind,
+          name,
+          path: full,
+          size: st.size,
+          text: await fs.promises.readFile(full, 'utf8'),
+        };
+      }
+      return fail(`暂不支持预览 .${ext.replace('.', '') || '?'} 文件`, { size: st.size });
+    } catch (e) {
+      return fail(e instanceof Error ? e.message : String(e));
+    }
   });
   ipcMain.handle(IPC.OpenInBrowser, async (_e, browser: 'chrome' | 'edge', url: string) => {
     if (!/^https?:\/\//i.test(url)) throw new Error('仅允许打开 http/https 链接');
@@ -697,7 +812,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.RemoteGetStatus, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
     await remoteServer.detectNetworkCandidates();
-    return remoteServer.getStatusSnapshot();
+    return enrichRemoteStatus(remoteServer.getStatusSnapshot());
   });
   ipcMain.handle(IPC.RemoteSaveConfig, async (_e, patch: Partial<RemoteConfig>) => {
     if (!remoteAuth || !remoteServer) throw new Error('remote not initialized');
@@ -717,37 +832,57 @@ function registerIpc(): void {
       } else {
         await remoteServer.stopInternal();
       }
+      await syncMcpBridgeWithRemote();
     }
     syncRemoteRuntimeGuards();
-    return remoteServer.getStatusSnapshot();
+    const snap = enrichRemoteStatus(remoteServer.getStatusSnapshot());
+    sendToRenderer(IPC.RemoteStatusChanged, snap);
+    return snap;
   });
   ipcMain.handle(IPC.RemoteCreatePairing, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
     return await remoteServer.createPairingInfo();
   });
+  ipcMain.handle(IPC.RemoteCreatePluginToken, async (_e, deviceName?: string) => {
+    if (!remoteAuth || !remoteServer) throw new Error('remote not initialized');
+    if (!remoteServer.isRunning()) {
+      throw new Error('请先开启远程服务再生成 Agent / MCP 令牌');
+    }
+    if (!agentMcpBridge?.isRunning() || !agentMcpBridge.getMcpUrl()) {
+      throw new Error(`本机 MCP 服务未启动${mcpLastError ? `：${mcpLastError}` : ''}，无法签发令牌`);
+    }
+    const created = await remoteAuth.createPluginToken(String(deviceName ?? 'Antigravity'));
+    sendToRenderer(IPC.RemoteStatusChanged, enrichRemoteStatus(remoteServer.getStatusSnapshot()));
+    return {
+      ...created,
+      mcpUrl: agentMcpBridge.getMcpUrl(),
+    };
+  });
   ipcMain.handle(IPC.RemoteRevokeDevice, async (_e, deviceId: string) => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
-    return await remoteServer.revokeDeviceAndKick(String(deviceId ?? ''));
+    return enrichRemoteStatus(await remoteServer.revokeDeviceAndKick(String(deviceId ?? '')));
   });
   ipcMain.handle(IPC.RemoteRevokeAllDevices, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
-    const snap = await remoteServer.killSwitch();
+    await agentMcpBridge?.stop().catch(() => undefined);
+    const snap = enrichRemoteStatus(await remoteServer.killSwitch());
     syncRemoteRuntimeGuards();
+    sendToRenderer(IPC.RemoteStatusChanged, snap);
     return snap;
   });
   ipcMain.handle(IPC.RemoteRegenerateCert, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
-    return await remoteServer.regenerateCertAndKickAll();
+    return enrichRemoteStatus(await remoteServer.regenerateCertAndKickAll());
   });
   ipcMain.handle(IPC.RemoteRenewCertSan, async () => {
     if (!remoteAuth || !remoteServer) throw new Error('remote not initialized');
     const hosts = remoteServer.getBoundPorts().map((b) => b.host);
     await remoteAuth.renewCertSan(hosts.length ? hosts : ['127.0.0.1']);
-    return await remoteServer.reloadTlsContext();
+    return enrichRemoteStatus(await remoteServer.reloadTlsContext());
   });
   ipcMain.handle(IPC.RemoteReloadCustomCert, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
-    return await remoteServer.reloadTlsContext();
+    return enrichRemoteStatus(await remoteServer.reloadTlsContext());
   });
 
   // ---- 自定义标题栏 ----
@@ -886,8 +1021,16 @@ app.whenReady().then(async () => {
     staticDir: path.join(__dirname, '../renderer'),
     devRendererUrl: process.env.ELECTRON_RENDERER_URL,
     onStatusChange: (status) => {
-      sendToRenderer(IPC.RemoteStatusChanged, status);
+      sendToRenderer(IPC.RemoteStatusChanged, enrichRemoteStatus(status));
     },
+    log: (line) => appendDiag(line),
+  });
+
+  agentMcpBridge = new AgentMcpBridge({
+    backend: backendService,
+    auth: remoteAuth,
+    sessionsRootDir: () => path.join(getAgentDir(), 'sessions'),
+    getInfo: () => ({ uiVersion: UI_VERSION, ompVersion: ompVersion || 'unknown', ompPath }),
     log: (line) => appendDiag(line),
   });
 
@@ -897,6 +1040,7 @@ app.whenReady().then(async () => {
       backendService?.trackPoolFrame(sessionPath, frame);
       wecomBridge?.handleFrame(sessionPath, frame as Record<string, unknown>);
       feishuBridge?.handleFrame(sessionPath, frame as Record<string, unknown>);
+      agentMcpBridge?.handleFrame(sessionPath, frame);
       backendService?.emitEvent(IPC.RpcEvent, { ...(frame as object), __sessionPath: sessionPath }, 'all');
     },
     onReady: (sessionPath) => backendService?.emitEvent(IPC.RpcReady, sessionPath, 'all'),
@@ -904,12 +1048,14 @@ app.whenReady().then(async () => {
       backendService?.handlePoolSessionExit(sessionPath);
       wecomBridge?.handleProcessExit(sessionPath);
       feishuBridge?.handleProcessExit(sessionPath);
+      agentMcpBridge?.handleProcessExit(sessionPath, code);
       backendService?.emitEvent(IPC.OmpExit, { sessionPath, code }, 'all');
     },
     onReplaced: (sessionPath) => {
       backendService?.handlePoolSessionExit(sessionPath);
       wecomBridge?.handleProcessExit(sessionPath);
       feishuBridge?.handleProcessExit(sessionPath);
+      agentMcpBridge?.handleProcessExit(sessionPath, null);
     },
     onStderr: (sessionPath, line) => backendService?.emitEvent(IPC.OmpStderr, { sessionPath, line }, 'all'),
     onLog: (line) => { /* pool 内部日志（如 LRU 淘汰），静默 */ },
@@ -962,11 +1108,18 @@ app.whenReady().then(async () => {
   createWindow();
   buildAppMenu();
 
-  // 若配置为启用远程访问，自动拉起 HTTPS/WSS 服务（启动失败仅记入 lastError，不阻塞桌面启动）
+  // 若配置为启用远程访问，自动拉起 HTTPS/WSS 服务与本机 HTTP MCP 桥（启动失败仅记入 lastError，不阻塞桌面启动）
   if (remoteAuth.getConfigSync().enabled) {
-    void remoteServer.start().then(() => syncRemoteRuntimeGuards()).catch((e) => {
-      appendDiag(`[remote] auto-start failed: ${e instanceof Error ? e.message : String(e)}`);
-    });
+    void remoteServer
+      .start()
+      .then(async () => {
+        await syncMcpBridgeWithRemote();
+        syncRemoteRuntimeGuards();
+        sendToRenderer(IPC.RemoteStatusChanged, enrichRemoteStatus(remoteServer!.getStatusSnapshot()));
+      })
+      .catch((e) => {
+        appendDiag(`[remote] auto-start failed: ${e instanceof Error ? e.message : String(e)}`);
+      });
   }
 
   // 定时任务调度 ticker：AutomationTrigger 仅发桌面主窗口，AutomationChanged 全端广播
@@ -1019,6 +1172,7 @@ function showAboutDialog(): void {
 
 app.on('window-all-closed', () => {
   appQuitting = true;
+  void agentMcpBridge?.stop();
   void remoteServer?.stopInternal();
   ensureTray(false);
   if (powerSaveId !== null && powerSaveBlocker.isStarted(powerSaveId)) {
@@ -1032,6 +1186,7 @@ app.on('window-all-closed', () => {
 });
 app.on('before-quit', () => {
   appQuitting = true;
+  void agentMcpBridge?.stop();
   void remoteServer?.stopInternal();
   ensureTray(false);
   if (powerSaveId !== null && powerSaveBlocker.isStarted(powerSaveId)) {

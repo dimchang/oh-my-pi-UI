@@ -8,6 +8,8 @@ import type {
   RemoteBrowseFsResult,
   RemoteConfig,
   RemotePairingInfo,
+  RemotePluginTokenResult,
+  RemotePromptSentPayload,
   RemoteStatusSnapshot,
 } from './remote-types';
 
@@ -29,6 +31,8 @@ export const IPC = {
   OpenInBrowser: 'shell:open-in-browser', // (browser: 'chrome'|'edge', url: string) => Promise<void> — 用指定浏览器打开链接（找不到时回退系统默认）
   ClipboardWriteText: 'clipboard:write-text', // (text: string) => Promise<void> — 写系统剪贴板
   ShowItemInFolder: 'shell:show-item-in-folder', // (fullPath: string) => Promise<void> — 在文件管理器中定位文件
+  /** 读取本地文件用于应用内预览（HTML/图片/Markdown/文本），限制 8MB，支持传入 baseDir 解析相对路径。 */
+  ReadFilePreview: 'shell:read-file-preview', // (filePath: string, baseDir?: string) => Promise<FilePreview>
   ShowSaveDialog: 'dialog:save', // (defaultPath?: string) => Promise<string | null>
   ListFiles: 'fs:list-files', // (dirPath: string) => Promise<FileEntry[]>
   RendererReady: 'renderer:ready', // () => void — 渲染进程就绪（多进程下不再直接起 omp，仅通知）
@@ -127,6 +131,7 @@ export const IPC = {
   RemoteGetStatus: 'remote:get-status',
   RemoteSaveConfig: 'remote:save-config',
   RemoteCreatePairing: 'remote:create-pairing',
+  RemoteCreatePluginToken: 'remote:create-plugin-token',
   RemoteRevokeDevice: 'remote:revoke-device',
   RemoteRevokeAllDevices: 'remote:revoke-all-devices',
   RemoteRegenerateCert: 'remote:regenerate-cert',
@@ -141,6 +146,7 @@ export const IPC = {
   RemoteUiResolved: 'remote:ui-resolved',
   RemoteWorkspacesChanged: 'remote:workspaces-changed',
   RemoteSessionsChanged: 'remote:sessions-changed',
+  RemotePromptSent: 'remote:prompt-sent',
 } as const;
 
 export type IpcChannel = (typeof IPC)[keyof typeof IPC];
@@ -200,6 +206,20 @@ export interface PickedFile {
   name: string;
   /** 字节大小 */
   size: number;
+}
+
+/** 应用内文件预览结果（ReadFilePreview）。
+ *  html → iframe srcdoc 渲染；image → img DataURL；markdown → 渲染；text → 纯文本；binary → 不支持 */
+export interface FilePreview {
+  ok: boolean;
+  kind: 'html' | 'image' | 'markdown' | 'text' | 'binary';
+  name: string;
+  path: string;
+  size?: number;
+  mime?: string;
+  text?: string;
+  dataUrl?: string;
+  error?: string;
 }
 
 /** 文件树条目 */
@@ -611,6 +631,8 @@ export interface OmpApi {
   showItemInFolder(fullPath: string): Promise<void>;
   showSaveDialog(defaultPath?: string): Promise<string | null>;
   listFiles(dirPath: string): Promise<FileEntry[]>;
+  /** 读取本地文件用于应用内预览（HTML/图片/Markdown/文本，上限 8MB；可选 baseDir 用于解析相对路径） */
+  readFilePreview(filePath: string, baseDir?: string): Promise<FilePreview>;
   /** 帧订阅：每帧带 __sessionPath 标记属于哪个会话（renderer 按此路由到对应缓冲） */
   onEvent(cb: (frame: OmpFrame & { __sessionPath?: string }) => void): () => void;
   /** 某会话进程 ready */
@@ -725,6 +747,7 @@ export interface OmpApi {
   getRemoteStatus?(): Promise<RemoteStatusSnapshot>;
   saveRemoteConfig?(patch: Partial<RemoteConfig>): Promise<RemoteStatusSnapshot>;
   createRemotePairing?(): Promise<RemotePairingInfo>;
+  createRemotePluginToken?(deviceName?: string): Promise<RemotePluginTokenResult>;
   revokeRemoteDevice?(deviceId: string): Promise<RemoteStatusSnapshot>;
   revokeAllRemoteDevices?(): Promise<RemoteStatusSnapshot>;
   regenerateRemoteCert?(): Promise<RemoteStatusSnapshot>;
@@ -737,4 +760,5 @@ export interface OmpApi {
   onRemoteUiResolved?(cb: (payload: { id: string; sessionPath: string }) => void): () => void;
   onRemoteWorkspacesChanged?(cb: (payload: { version: number }) => void): () => void;
   onRemoteSessionsChanged?(cb: () => void): () => void;
+  onRemotePromptSent?(cb: (payload: RemotePromptSentPayload) => void): () => void;
 }

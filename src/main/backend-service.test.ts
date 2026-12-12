@@ -245,4 +245,30 @@ describe('OmpBackendService', () => {
     expect(res.entries.map((e) => e.name)).toEqual(['hook.ts']);
     expect((res.entries[0] as unknown as { content?: string }).content).toBeUndefined();
   });
+
+  it('emits RemotePromptSent to desktop-only when remote client sends prompt/steer/follow_up', async () => {
+    broadcasts.length = 0;
+    await service.invokeChannel(
+      IPC.RpcSend,
+      ['/proj/s1.jsonl', { type: 'prompt', message: 'hello from plugin' }],
+      { isRemote: true },
+    );
+    const remoteEvents = broadcasts.filter((b) => b.channel === IPC.RemotePromptSent);
+    expect(remoteEvents).toHaveLength(1);
+    expect(remoteEvents[0]?.target).toBe('desktop-only');
+    expect(remoteEvents[0]?.payload).toMatchObject({
+      sessionPath: '/proj/s1.jsonl',
+      message: 'hello from plugin',
+      mode: 'prompt',
+    });
+
+    // 桌面端自己发送时不重复触发 RemotePromptSent
+    broadcasts.length = 0;
+    await service.invokeChannel(
+      IPC.RpcSend,
+      ['/proj/s1.jsonl', { type: 'prompt', message: 'hello from desktop' }],
+      { isRemote: false },
+    );
+    expect(broadcasts.filter((b) => b.channel === IPC.RemotePromptSent)).toHaveLength(0);
+  });
 });

@@ -54,7 +54,7 @@ import type {
 import { sanitizeModelsConfigForRemote } from './omp-config';
 
 export interface PoolLike {
-  get(sessionPath: string): { hooks?: string[] } | undefined;
+  get(sessionPath: string): { hooks?: string[]; cwd?: string } | undefined;
   onlinePaths(): string[];
   pin(sessionPath: string, requestId: string): void;
   unpin(sessionPath: string, requestId: string): void;
@@ -438,7 +438,12 @@ export class OmpBackendService {
     };
   }
 
-  async rpcSend(sessionPath: string, cmd: RpcCommand, timeoutMs?: number): Promise<unknown> {
+  async rpcSend(
+    sessionPath: string,
+    cmd: RpcCommand,
+    timeoutMs?: number,
+    opts?: { isRemote?: boolean },
+  ): Promise<unknown> {
     const pool = this.deps.getPool();
     if (!pool) throw new Error('pool not initialized');
 
@@ -487,7 +492,29 @@ export class OmpBackendService {
     }
 
     try {
-      return await pool.send(sessionPath, cmd, timeoutMs);
+      const res = await pool.send(sessionPath, cmd, timeoutMs);
+      if (
+        opts?.isRemote &&
+        res.success &&
+        (cmd.type === 'prompt' || cmd.type === 'steer' || cmd.type === 'follow_up')
+      ) {
+        const message = typeof (cmd as { message?: unknown }).message === 'string'
+          ? (cmd as { message: string }).message
+          : '';
+        if (message) {
+          this.emitEvent(
+            IPC.RemotePromptSent,
+            {
+              sessionPath,
+              cwd: pool.get(sessionPath)?.cwd ?? '',
+              message,
+              mode: cmd.type,
+            },
+            'desktop-only',
+          );
+        }
+      }
+      return res;
     } catch (e) {
       return { __rpcError: e instanceof Error ? e.message : String(e) };
     }
@@ -1009,7 +1036,12 @@ export class OmpBackendService {
 
     switch (channel) {
       case IPC.RpcSend:
-        return this.rpcSend(String(args[0] ?? ''), args[1] as RpcCommand, args[2] as number | undefined);
+        return this.rpcSend(
+          String(args[0] ?? ''),
+          args[1] as RpcCommand,
+          args[2] as number | undefined,
+          { isRemote: ctx.isRemote },
+        );
       case IPC.OmpAcquire:
         return this.acquireSession(
           String(args[0] ?? ''),

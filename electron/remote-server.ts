@@ -22,8 +22,10 @@ import * as QRCode from 'qrcode';
 import { WebSocketServer, WebSocket } from 'ws';
 import { parseMultipartFormData } from '../src/main/remote-multipart';
 import type {
+  EndpointKind,
   EndpointSpec,
   PairingPayload,
+  RemoteClientPlatform,
   RemoteEventEnvelope,
   RemoteInterfaceCandidate,
   RemotePairingInfo,
@@ -228,6 +230,7 @@ export class RemoteServer {
   private activeTls: ActiveTlsContext | null = null;
   private candidates: RemoteInterfaceCandidate[] = [];
   private stopping = false;
+  private lastWarning: string | undefined;
   private lastError: string | undefined;
 
   constructor(private readonly opts: RemoteServerOptions) {}
@@ -310,11 +313,16 @@ export class RemoteServer {
     return out;
   }
 
-  private resolveBindHosts(candidates: RemoteInterfaceCandidate[]): string[] {
+  private resolveBindHosts(candidates: RemoteInterfaceCandidate[]): { hosts: string[]; warning?: string } {
     if (this.opts.testBindHosts && this.opts.testBindHosts.length > 0) {
-      return [...new Set(this.opts.testBindHosts)];
+      return { hosts: [...new Set(this.opts.testBindHosts)] };
     }
     const cfg = this.opts.auth.getConfigSync();
+    // 只要服务总开关开启，始终绑定本机回环 127.0.0.1（供本机插件/MCP/外部智能体调用）；
+    // 远程网络暴露（关闭 / 仅 Tailscale / 局域网+Tailscale）与其叠加共存，互不冲突，且严禁 0.0.0.0。
+    if (cfg.bindMode === 'localhost-only') {
+      return { hosts: ['127.0.0.1'] };
+    }
     const tsCandidates = candidates.filter((c) => c.kind === 'tailscale');
     const lanCandidates = candidates.filter((c) => c.kind === 'lan');
 
@@ -325,9 +333,12 @@ export class RemoteServer {
 
     if (cfg.bindMode === 'tailscale-only') {
       if (!pickedTs) {
-        throw new Error('未检测到已连接的 Tailscale IPv4 接口（拒绝降级监听 0.0.0.0）');
+        return {
+          hosts: ['127.0.0.1'],
+          warning: '未检测到已连接的 Tailscale IPv4 接口，当前仅监听本机 127.0.0.1（拒绝降级监听 0.0.0.0）',
+        };
       }
-      return [pickedTs];
+      return { hosts: ['127.0.0.1', pickedTs] };
     }
 
     const pickedLan =
@@ -335,11 +346,14 @@ export class RemoteServer {
         ? cfg.selectedLanIp
         : lanCandidates[0]?.ip) ?? undefined;
 
-    const hosts = [pickedLan, pickedTs].filter((x): x is string => Boolean(x));
-    if (hosts.length === 0) {
-      throw new Error('未检测到可用的局域网或 Tailscale IPv4 接口（拒绝降级监听 0.0.0.0）');
+    const remoteHosts = [pickedLan, pickedTs].filter((x): x is string => Boolean(x));
+    if (remoteHosts.length === 0) {
+      return {
+        hosts: ['127.0.0.1'],
+        warning: '未检测到可用的局域网或 Tailscale IPv4 接口，当前仅监听本机 127.0.0.1（拒绝降级监听 0.0.0.0）',
+      };
     }
-    return [...new Set(hosts)];
+    return { hosts: [...new Set(['127.0.0.1', ...remoteHosts])] };
   }
 
   async start(): Promise<RemoteStatusSnapshot> {
@@ -347,20 +361,14 @@ export class RemoteServer {
       await this.stopInternal();
     }
     this.stopping = false;
+    this.lastWarning = undefined;
     this.lastError = undefined;
 
     await this.opts.auth.init();
     const cfg = await this.opts.auth.loadConfig();
     const candidates = await this.detectNetworkCandidates();
 
-    let hosts: string[];
-    try {
-      hosts = this.resolveBindHosts(candidates);
-    } catch (e) {
-      this.lastError = e instanceof Error ? e.message : String(e);
-      this.emitStatus();
-      throw e;
-    }
+    const { hosts, warning } = this.resolveBindHosts(candidates);
 
     const tlsCtx = await this.opts.auth.loadActiveTlsContext(hosts);
     this.activeTls = tlsCtx;
@@ -369,7 +377,8 @@ export class RemoteServer {
     const created: BoundServer[] = [];
     try {
       for (const host of hosts) {
-        const b = await this.listenOnHost(host, listenPort, tlsCtx);
+        const targetPort = listenPort !== 0 ? listenPort : (created[0]?.port ?? 0);
+        const b = await this.listenOnHost(host, targetPort, tlsCtx);
         created.push(b);
       }
     } catch (e) {
@@ -387,6 +396,7 @@ export class RemoteServer {
     }
 
     this.bound = created;
+    this.lastWarning = warning;
     this.pingTimer = setInterval(() => this.heartbeatWsClients(), 25_000);
     this.opts.log?.(
       `[remote] listening on ${this.bound.map((b) => `${b.host}:${b.port}`).join(', ')} (renderer=${this.shouldUseDevProxy() ? 'dev-proxy' : 'static'})`,
@@ -594,7 +604,11 @@ export class RemoteServer {
       throw new Error('请先开启远程服务再生成配对二维码');
     }
     const sess = this.opts.auth.createPairingSession();
-    const endpoints = this.buildEndpoints();
+    const allEndpoints = this.buildEndpoints();
+    // 同时监听远程网卡与本机 127.0.0.1 时，二维码中仅放远程可达端点（避免手机端探活 127.0.0.1）；
+    // 仅本机监听时保留 127.0.0.1 供本机插件/MCP 配对。
+    const remoteEndpoints = allEndpoints.filter((e) => e.kind !== 'localhost');
+    const endpoints = remoteEndpoints.length > 0 ? remoteEndpoints : allEndpoints;
     const payload: PairingPayload = {
       v: 1,
       serverId: cfg.serverId,
@@ -621,25 +635,31 @@ export class RemoteServer {
     const certPin = this.activeTls?.certPin ?? '';
     const list: EndpointSpec[] = [];
 
+    const remoteList: EndpointSpec[] = [];
+    const localList: EndpointSpec[] = [];
+
     for (const b of this.bound) {
-      const isTs = isTailscaleCgnatIpv4(b.host);
-      list.push({
+      const kind: EndpointKind =
+        b.host === '127.0.0.1' ? 'localhost' : isTailscaleCgnatIpv4(b.host) ? 'tailscale' : 'lan';
+      const spec: EndpointSpec = {
         origin: `https://${b.host}:${b.port}`,
-        kind: isTs ? 'tailscale' : 'lan',
+        kind,
         tlsMode: 'pinned',
         certPin,
-      });
+      };
+      if (kind === 'localhost') localList.push(spec);
+      else remoteList.push(spec);
     }
     if (cfg.customCert?.domain) {
       const portPart = this.bound[0]?.port ?? cfg.port;
-      list.push({
+      remoteList.push({
         origin: `https://${cfg.customCert.domain}:${portPart}`,
         kind: 'tailscale',
         tlsMode: 'system_ca',
         certPin: certPin || undefined,
       });
     }
-    return list;
+    return [...remoteList, ...localList];
   }
 
   getStatusSnapshot(): RemoteStatusSnapshot {
@@ -661,6 +681,7 @@ export class RemoteServer {
       onlineCount: onlineIds.size,
       devices,
       candidates: this.candidates,
+      lastWarning: this.lastWarning,
       lastError: this.lastError,
       config: cfg,
     };
@@ -771,8 +792,9 @@ export class RemoteServer {
 
       // 3. 核销配对码
       if (method === 'POST' && pathname === '/api/pair') {
-        const body = await readJsonBody<{ pairToken?: string; deviceName?: string; platform?: 'android' | 'web' }>(req);
-        const platform = body.platform === 'web' ? 'web' : 'android';
+        const body = await readJsonBody<{ pairToken?: string; deviceName?: string; platform?: RemoteClientPlatform }>(req);
+        const platform: RemoteClientPlatform =
+          body.platform === 'web' ? 'web' : body.platform === 'plugin' ? 'plugin' : 'android';
         try {
           const { device, deviceToken } = await this.opts.auth.redeemPairToken(
             String(body.pairToken ?? ''),

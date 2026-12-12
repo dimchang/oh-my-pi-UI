@@ -7,7 +7,12 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { useApp } from '../store';
-import type { RemoteBindMode, RemotePairingInfo, RemoteStatusSnapshot } from '../../shared/remote-types';
+import type {
+  RemoteBindMode,
+  RemotePairingInfo,
+  RemotePluginTokenResult,
+  RemoteStatusSnapshot,
+} from '../../shared/remote-types';
 
 export const SettingsRemote: React.FC = () => {
   const remoteSupported = typeof window.omp.getRemoteStatus === 'function';
@@ -16,6 +21,10 @@ export const SettingsRemote: React.FC = () => {
   const [error, setError] = useState('');
   const [pairing, setPairing] = useState<RemotePairingInfo | null>(null);
   const [countdownSec, setCountdownSec] = useState(0);
+  const [pluginCreatorOpen, setPluginCreatorOpen] = useState(false);
+  const [pluginNameDraft, setPluginNameDraft] = useState('Antigravity');
+  const [createdPluginToken, setCreatedPluginToken] = useState<RemotePluginTokenResult | null>(null);
+  const [copiedHint, setCopiedHint] = useState('');
   const [confirmAction, setConfirmAction] = useState<'kill' | 'regen-cert' | null>(null);
 
   const [portDraft, setPortDraft] = useState('17580');
@@ -30,7 +39,7 @@ export const SettingsRemote: React.FC = () => {
     setCustomCertPath(snap.config.customCert?.certPath ?? '');
     setCustomKeyPath(snap.config.customCert?.keyPath ?? '');
     setCustomDomain(snap.config.customCert?.domain ?? '');
-    if (snap.lastError) setError(snap.lastError);
+    setError(snap.lastError ?? '');
   }, []);
 
   const refresh = useCallback(async () => {
@@ -106,6 +115,46 @@ export const SettingsRemote: React.FC = () => {
     }
   };
 
+  const handleCreatePluginToken = async () => {
+    if (!window.omp.createRemotePluginToken) return;
+    setBusy(true);
+    setError('');
+    setCopiedHint('');
+    try {
+      const res = await window.omp.createRemotePluginToken(pluginNameDraft.trim() || 'Antigravity');
+      setCreatedPluginToken(res);
+      setPluginCreatorOpen(false);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const copyWithFeedback = async (text: string, label: string) => {
+    await window.omp.copyText(text);
+    setCopiedHint(`已复制${label}`);
+    window.setTimeout(() => setCopiedHint(''), 2000);
+  };
+
+  const resolvedMcpUrl = createdPluginToken?.mcpUrl || status?.mcpUrl || '';
+  const mcpSnippet = createdPluginToken && resolvedMcpUrl
+    ? JSON.stringify(
+        {
+          mcpServers: {
+            'omp-ui': {
+              url: resolvedMcpUrl,
+              headers: {
+                Authorization: `Bearer ${createdPluginToken.deviceToken}`,
+              },
+            },
+          },
+        },
+        null,
+        2,
+      )
+    : '';
+
   const cfg = status?.config;
   const tsCandidates = status?.candidates.filter((c) => c.kind === 'tailscale') ?? [];
   const lanCandidates = status?.candidates.filter((c) => c.kind === 'lan') ?? [];
@@ -115,10 +164,16 @@ export const SettingsRemote: React.FC = () => {
       <section className="settings-section">
         <h3 className="settings-section-title">远程服务状态（HTTPS + WSS · IPv4-only）</h3>
         <p className="settings-section-desc">
-          默认关闭。开启后仅显式绑定到选定的 Tailscale / 局域网 IPv4 地址（严禁 0.0.0.0 泛监听）。
+          默认关闭。开启后始终监听本机 <code>127.0.0.1</code>（供本机插件 / 外部智能体调用），并可按需同时暴露到选定的 Tailscale / 局域网 IPv4 地址（严禁 0.0.0.0 泛监听）。
         </p>
 
         {error && <div className="settings-error" style={{ marginBottom: 12 }}>{error}</div>}
+        {status?.lastWarning && (
+          <div className="remote-warning-banner" style={{ marginBottom: 12 }}>⚠ {status.lastWarning}</div>
+        )}
+        {status?.mcpError && (
+          <div className="remote-warning-banner" style={{ marginBottom: 12 }}>⚠ 本机 MCP 服务未能启动：{status.mcpError}</div>
+        )}
 
         <div className="remote-status-bar">
           <div>
@@ -126,7 +181,9 @@ export const SettingsRemote: React.FC = () => {
             <strong>{status?.running ? '运行中' : '已停止'}</strong>
             {status?.running && status.listeningAddresses.length > 0 && (
               <span className="settings-hint" style={{ marginLeft: 10 }}>
-                监听：{status.listeningAddresses.join(' , ')} · 在线设备 {status.onlineCount} 台
+                监听：{status.listeningAddresses.join(' , ')}
+                {status.mcpUrl ? ` · MCP：${status.mcpUrl}` : ''}
+                {` · 在线设备 ${status.onlineCount} 台`}
               </span>
             )}
           </div>
@@ -154,111 +211,136 @@ export const SettingsRemote: React.FC = () => {
 
       <section className="settings-section">
         <h3 className="settings-section-title">网络与网卡绑定</h3>
-        <div className="settings-field">
-          <label className="settings-field-label">监听模式</label>
-          <div className="segmented">
-            {([
-              { value: 'tailscale-only', label: '仅 Tailscale（最安全）' },
-              { value: 'lan-and-tailscale', label: '局域网 + Tailscale' },
-            ] as Array<{ value: RemoteBindMode; label: string }>).map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                className={`segmented-item ${cfg?.bindMode === opt.value ? 'active' : ''}`}
-                disabled={busy}
-                onClick={() => void savePatch({ bindMode: opt.value })}
-              >
-                {opt.label}
-              </button>
-            ))}
+        <div className="remote-form">
+          <div className="remote-field">
+            <label className="remote-field-label">远程网络暴露</label>
+            <div className="remote-field-control">
+              <div className="segmented">
+                {([
+                  { value: 'localhost-only', label: '关闭（仅本机）' },
+                  { value: 'tailscale-only', label: '仅 Tailscale（最安全）' },
+                  { value: 'lan-and-tailscale', label: '局域网 + Tailscale' },
+                ] as Array<{ value: RemoteBindMode; label: string }>).map((opt) => (
+                  <button
+                    key={opt.value}
+                    type="button"
+                    className={`segmented-item ${cfg?.bindMode === opt.value ? 'active' : ''}`}
+                    disabled={busy}
+                    onClick={() => void savePatch({ bindMode: opt.value })}
+                  >
+                    {opt.label}
+                  </button>
+                ))}
+              </div>
+              <p className="remote-field-hint">
+                {cfg?.bindMode === 'localhost-only'
+                  ? '已关闭远程网卡暴露，当前仅监听 127.0.0.1，供本机插件 / MCP / 外部智能体通过配对码安全调用。'
+                  : '服务将同时监听 127.0.0.1（本机插件）与所选远程网卡（手机/远程设备），互不冲突。'}
+              </p>
+            </div>
           </div>
-        </div>
 
-        <div className="settings-field">
-          <label className="settings-field-label">Tailscale 接口地址</label>
-          <select
-            className="settings-select"
-            value={cfg?.selectedTailscaleIp ?? tsCandidates[0]?.ip ?? ''}
-            onChange={(e) => void savePatch({ selectedTailscaleIp: e.target.value || undefined })}
-          >
-            {tsCandidates.length === 0 && <option value="">未检测到 Tailscale 接口（100.64/10）</option>}
-            {tsCandidates.map((c) => (
-              <option key={c.ip} value={c.ip}>
-                {c.ip}（{c.name}{c.verified ? ' · 已核实' : ''}）
-              </option>
-            ))}
-          </select>
-        </div>
+          {cfg?.bindMode !== 'localhost-only' && (
+            <div className="remote-field">
+              <label className="remote-field-label">Tailscale 地址</label>
+              <div className="remote-field-control">
+                <select
+                  className="settings-select"
+                  value={cfg?.selectedTailscaleIp ?? tsCandidates[0]?.ip ?? ''}
+                  onChange={(e) => void savePatch({ selectedTailscaleIp: e.target.value || undefined })}
+                >
+                  {tsCandidates.length === 0 && <option value="">未检测到 Tailscale 接口（100.64/10）</option>}
+                  {tsCandidates.map((c) => (
+                    <option key={c.ip} value={c.ip}>
+                      {c.ip}（{c.name}{c.verified ? ' · 已核实' : ''}）
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
 
-        {cfg?.bindMode === 'lan-and-tailscale' && (
-          <div className="settings-field">
-            <label className="settings-field-label">局域网接口地址</label>
-            <select
-              className="settings-select"
-              value={cfg?.selectedLanIp ?? lanCandidates[0]?.ip ?? ''}
-              onChange={(e) => void savePatch({ selectedLanIp: e.target.value || undefined })}
-            >
-              {lanCandidates.length === 0 && <option value="">未检测到物理局域网 IPv4</option>}
-              {lanCandidates.map((c) => (
-                <option key={c.ip} value={c.ip}>{c.ip}（{c.name}）</option>
-              ))}
-            </select>
+          {cfg?.bindMode === 'lan-and-tailscale' && (
+            <div className="remote-field">
+              <label className="remote-field-label">局域网地址</label>
+              <div className="remote-field-control">
+                <select
+                  className="settings-select"
+                  value={cfg?.selectedLanIp ?? lanCandidates[0]?.ip ?? ''}
+                  onChange={(e) => void savePatch({ selectedLanIp: e.target.value || undefined })}
+                >
+                  {lanCandidates.length === 0 && <option value="">未检测到物理局域网 IPv4</option>}
+                  {lanCandidates.map((c) => (
+                    <option key={c.ip} value={c.ip}>{c.ip}（{c.name}）</option>
+                  ))}
+                </select>
+              </div>
+            </div>
+          )}
+
+          <div className="remote-field">
+            <label className="remote-field-label">监听端口</label>
+            <div className="remote-field-control">
+              <div className="remote-field-row">
+                <input
+                  className="form-input"
+                  style={{ width: 110 }}
+                  placeholder="17580"
+                  value={portDraft}
+                  onChange={(e) => setPortDraft(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={() => {
+                    const n = Number(portDraft);
+                    if (Number.isInteger(n) && n >= 1024 && n <= 65535) {
+                      void savePatch({ port: n });
+                    } else {
+                      setError('端口必须为 1024–65535 之间的整数');
+                    }
+                  }}
+                >
+                  应用端口
+                </button>
+                <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void refresh()}>
+                  刷新网卡探测
+                </button>
+                <span className="remote-field-hint">默认 17580</span>
+              </div>
+            </div>
           </div>
-        )}
 
-        <div className="settings-field">
-          <label className="settings-field-label">端口（默认 17580）</label>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-            <input
-              className="form-input"
-              style={{ width: 120 }}
-              value={portDraft}
-              onChange={(e) => setPortDraft(e.target.value)}
-            />
-            <button
-              type="button"
-              className="btn btn-sm"
-              disabled={busy}
-              onClick={() => {
-                const n = Number(portDraft);
-                if (Number.isInteger(n) && n >= 1024 && n <= 65535) {
-                  void savePatch({ port: n });
-                } else {
-                  setError('端口必须为 1024–65535 之间的整数');
-                }
-              }}
-            >
-              应用端口
-            </button>
-            <button type="button" className="btn btn-sm" disabled={busy} onClick={() => void refresh()}>
-              刷新网卡探测
-            </button>
+          <div className="remote-field">
+            <label className="remote-field-label">后台运行</label>
+            <div className="remote-field-control">
+              <div className="remote-checks-row">
+                <label className="remote-check">
+                  <input
+                    type="checkbox"
+                    checked={cfg?.minimizeToTray ?? true}
+                    onChange={(e) => void savePatch({ minimizeToTray: e.target.checked })}
+                  />
+                  <span>关闭窗口时最小化到系统托盘（保活定时任务）</span>
+                </label>
+                <label className="remote-check">
+                  <input
+                    type="checkbox"
+                    checked={cfg?.preventSleep ?? true}
+                    onChange={(e) => void savePatch({ preventSleep: e.target.checked })}
+                  />
+                  <span>远程服务运行时阻止电脑休眠</span>
+                </label>
+              </div>
+            </div>
           </div>
-        </div>
-
-        <div className="settings-field" style={{ display: 'flex', gap: 20, flexWrap: 'wrap' }}>
-          <label className="remote-check">
-            <input
-              type="checkbox"
-              checked={cfg?.minimizeToTray ?? true}
-              onChange={(e) => void savePatch({ minimizeToTray: e.target.checked })}
-            />
-            <span>关闭窗口时最小化到系统托盘（保活定时任务）</span>
-          </label>
-          <label className="remote-check">
-            <input
-              type="checkbox"
-              checked={cfg?.preventSleep ?? true}
-              onChange={(e) => void savePatch({ preventSleep: e.target.checked })}
-            />
-            <span>远程服务运行时阻止电脑休眠</span>
-          </label>
         </div>
       </section>
 
       <section className="settings-section">
-        <h3 className="settings-section-title">配对新设备 & 已配对列表</h3>
-        <div style={{ display: 'flex', gap: 10, alignItems: 'center', marginBottom: 12 }}>
+        <h3 className="settings-section-title">配对新设备 / Agent MCP 令牌 & 已授权列表</h3>
+        <div className="remote-field-row" style={{ marginBottom: 12 }}>
           <button
             type="button"
             className="btn btn-primary"
@@ -267,12 +349,103 @@ export const SettingsRemote: React.FC = () => {
           >
             生成配对二维码（60 秒有效）
           </button>
-          {status?.endpoints?.[0] && (
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || !status?.running || !status?.mcpUrl}
+            onClick={() => {
+              setCreatedPluginToken(null);
+              setPluginCreatorOpen((v) => !v);
+            }}
+            title={status?.mcpUrl
+              ? '为本机 Antigravity / Claude Code / Cursor 等外部智能体生成标准 HTTP MCP 访问令牌'
+              : '请先确保本机 MCP 服务已就绪'}
+          >
+            生成 Agent / MCP 令牌
+          </button>
+          {status?.endpoints?.[0] && status.endpoints[0].kind !== 'localhost' && (
             <span className="settings-hint">
               手机浏览器配对页：<code>{status.endpoints[0].origin}/pair</code>
             </span>
           )}
+          {status?.mcpUrl && (
+            <span className="settings-hint">
+              本机 MCP 端点：<code>{status.mcpUrl}</code>
+            </span>
+          )}
         </div>
+
+        {pluginCreatorOpen && (
+          <div className="remote-pairing-box" style={{ marginBottom: 12 }}>
+            <div className="remote-pairing-meta">
+              <div><strong>签发外部智能体 / MCP 访问令牌</strong></div>
+              <div className="remote-field-hint">
+                ⚠️ 权限说明：该令牌拥有通过 OMP 在本机任意已存在目录执行任务的完整权限（默认 <code>yolo</code> 全自动批准），请仅签发给可信的本机智能体。令牌 90 天滑动有效，仅在创建时展示一次明文，磁盘仅保存 SHA-256 哈希，可在下方列表随时单独吊销。
+              </div>
+              <div className="remote-field-row">
+                <input
+                  className="form-input"
+                  style={{ width: 220 }}
+                  placeholder="令牌备注（如 Antigravity / Cursor）"
+                  value={pluginNameDraft}
+                  onChange={(e) => setPluginNameDraft(e.target.value)}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  disabled={busy}
+                  onClick={() => void handleCreatePluginToken()}
+                >
+                  确认生成
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busy}
+                  onClick={() => setPluginCreatorOpen(false)}
+                >
+                  取消
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {createdPluginToken && (
+          <div className="remote-pairing-box" style={{ marginBottom: 12 }}>
+            <div className="remote-pairing-meta">
+              <div className="remote-field-row" style={{ justifyContent: 'space-between' }}>
+                <strong>已签发「{createdPluginToken.device.name}」访问令牌（仅展示这一次）</strong>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setCreatedPluginToken(null)}
+                >
+                  关闭
+                </button>
+              </div>
+              <div className="remote-pair-code">
+                <code>{createdPluginToken.deviceToken}</code>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void copyWithFeedback(createdPluginToken.deviceToken, '访问令牌')}
+                >
+                  复制令牌
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void copyWithFeedback(mcpSnippet, ' MCP 配置 JSON')}
+                >
+                  复制 MCP 配置
+                </button>
+                {copiedHint && <span className="remote-field-hint">{copiedHint}</span>}
+              </div>
+              <pre className="remote-mcp-code">{mcpSnippet}</pre>
+            </div>
+          </div>
+        )}
 
         {pairing && (
           <div className="remote-pairing-box">
@@ -350,57 +523,60 @@ export const SettingsRemote: React.FC = () => {
           </button>
         </div>
 
-        <div className="settings-field">
-          <label className="settings-field-label">自定义 / Tailscale `.ts.net` 证书（可选）</label>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <input
-              className="form-input"
-              placeholder="证书文件路径（例如 C:\certs\my-pc.ts.net.crt）"
-              value={customCertPath}
-              onChange={(e) => setCustomCertPath(e.target.value)}
-            />
-            <input
-              className="form-input"
-              placeholder="私钥文件路径（例如 C:\certs\my-pc.ts.net.key）"
-              value={customKeyPath}
-              onChange={(e) => setCustomKeyPath(e.target.value)}
-            />
-            <input
-              className="form-input"
-              placeholder="域名（例如 my-pc.tailnet-abc.ts.net）"
-              value={customDomain}
-              onChange={(e) => setCustomDomain(e.target.value)}
-            />
-            <div style={{ display: 'flex', gap: 8 }}>
-              <button
-                type="button"
-                className="btn btn-sm"
-                disabled={busy}
-                onClick={() =>
-                  void savePatch({
-                    customCert:
-                      customCertPath.trim() && customKeyPath.trim()
-                        ? {
-                            certPath: customCertPath.trim(),
-                            keyPath: customKeyPath.trim(),
-                            domain: customDomain.trim() || undefined,
-                          }
-                        : undefined,
-                  })
-                }
-              >
-                保存自定义证书
-              </button>
-              {cfg?.customCert && (
+        <div className="remote-field">
+          <label className="remote-field-label">自定义证书</label>
+          <div className="remote-field-control">
+            <p className="remote-field-hint">可选，例如 Tailscale `.ts.net` 证书</p>
+            <div className="remote-cert-stack">
+              <input
+                className="form-input"
+                placeholder="证书文件路径（例如 C:\certs\my-pc.ts.net.crt）"
+                value={customCertPath}
+                onChange={(e) => setCustomCertPath(e.target.value)}
+              />
+              <input
+                className="form-input"
+                placeholder="私钥文件路径（例如 C:\certs\my-pc.ts.net.key）"
+                value={customKeyPath}
+                onChange={(e) => setCustomKeyPath(e.target.value)}
+              />
+              <input
+                className="form-input"
+                placeholder="域名（例如 my-pc.tailnet-abc.ts.net）"
+                value={customDomain}
+                onChange={(e) => setCustomDomain(e.target.value)}
+              />
+              <div className="remote-field-row">
                 <button
                   type="button"
                   className="btn btn-sm"
                   disabled={busy}
-                  onClick={() => void window.omp.reloadCustomRemoteCert?.().then(applySnap)}
+                  onClick={() =>
+                    void savePatch({
+                      customCert:
+                        customCertPath.trim() && customKeyPath.trim()
+                          ? {
+                              certPath: customCertPath.trim(),
+                              keyPath: customKeyPath.trim(),
+                              domain: customDomain.trim() || undefined,
+                            }
+                          : undefined,
+                    })
+                  }
                 >
-                  热重载证书文件
+                  保存自定义证书
                 </button>
-              )}
+                {cfg?.customCert && (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    disabled={busy}
+                    onClick={() => void window.omp.reloadCustomRemoteCert?.().then(applySnap)}
+                  >
+                    热重载证书文件
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         </div>
