@@ -6,7 +6,14 @@ import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
 import { IPC, type OmpApi, type FileEntry, type PickedFile, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type CustomCssConfig, type AutomationsFile, type AutomationTask, type AutomationRun, type WecomBridgeConfig, type WecomBridgeStatus } from '../src/shared/ipc-channels';
 // 审查 P1 修复：下方 api 签名引用了这三个类型，缺导入会让 typecheck 全程红着
 import type { RpcCommand, OmpFrame, ModelInfo } from '../src/shared/rpc-types';
-import type { RemoteConfig, RemotePromptSentPayload, RemoteStatusSnapshot } from '../src/shared/remote-types';
+import type {
+  LocalBridgeAgentInput,
+  LocalBridgeConfig,
+  LocalBridgeStatusSnapshot,
+  RemoteConfig,
+  RemotePromptSentPayload,
+  RemoteStatusSnapshot,
+} from '../src/shared/remote-types';
 
 function subscribe<T>(channel: string, cb: (payload: T) => void): () => void {
   const listener = (_e: IpcRendererEvent, payload: T) => cb(payload);
@@ -133,8 +140,6 @@ const api: OmpApi = {
   getRemoteStatus: () => ipcRenderer.invoke(IPC.RemoteGetStatus),
   saveRemoteConfig: (patch: Partial<RemoteConfig>) => ipcRenderer.invoke(IPC.RemoteSaveConfig, patch),
   createRemotePairing: () => ipcRenderer.invoke(IPC.RemoteCreatePairing),
-  createRemotePluginToken: (deviceName?: string) =>
-    ipcRenderer.invoke(IPC.RemoteCreatePluginToken, deviceName),
   revokeRemoteDevice: (deviceId: string) => ipcRenderer.invoke(IPC.RemoteRevokeDevice, deviceId),
   revokeAllRemoteDevices: () => ipcRenderer.invoke(IPC.RemoteRevokeAllDevices),
   regenerateRemoteCert: () => ipcRenderer.invoke(IPC.RemoteRegenerateCert),
@@ -142,6 +147,20 @@ const api: OmpApi = {
   reloadCustomRemoteCert: () => ipcRenderer.invoke(IPC.RemoteReloadCustomCert),
   onRemoteStatusChanged: (cb: (status: RemoteStatusSnapshot) => void) =>
     subscribe<RemoteStatusSnapshot>(IPC.RemoteStatusChanged, cb),
+
+  // 本地控制桥管理（仅桌面端）
+  getLocalBridgeStatus: () => ipcRenderer.invoke(IPC.LocalBridgeGetStatus),
+  saveLocalBridgeConfig: (patch: Partial<LocalBridgeConfig>) =>
+    ipcRenderer.invoke(IPC.LocalBridgeSaveConfig, patch),
+  createLocalBridgeAgent: (input?: LocalBridgeAgentInput) =>
+    ipcRenderer.invoke(IPC.LocalBridgeCreateAgent, input),
+  updateLocalBridgeAgent: (agentId: string, patch: LocalBridgeAgentInput) =>
+    ipcRenderer.invoke(IPC.LocalBridgeUpdateAgent, agentId, patch),
+  revokeLocalBridgeAgent: (agentId: string) =>
+    ipcRenderer.invoke(IPC.LocalBridgeRevokeAgent, agentId),
+  revokeAllLocalBridgeAgents: () => ipcRenderer.invoke(IPC.LocalBridgeRevokeAll),
+  onLocalBridgeStatusChanged: (cb: (status: LocalBridgeStatusSnapshot) => void) =>
+    subscribe<LocalBridgeStatusSnapshot>(IPC.LocalBridgeStatusChanged, cb),
 
   // 多端协同广播
   onRemoteUiResolved: (cb: (payload: { id: string; sessionPath: string }) => void) =>

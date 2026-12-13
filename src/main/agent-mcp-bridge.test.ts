@@ -7,11 +7,11 @@ import * as fs from 'node:fs';
 import * as http from 'node:http';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { LocalBridgeAuthManager } from '../../electron/local-bridge-auth';
 import { RemoteAuthManager } from '../../electron/remote-auth';
 import { OmpBackendService, type PoolLike } from '../../electron/backend-service';
 import {
   AgentMcpBridge,
-  deriveLocalMcpPort,
   isAllowedLoopbackHost,
   isAllowedOriginHeader,
   isWithinSessionsRoot,
@@ -59,11 +59,7 @@ function httpJsonRequest(
 }
 
 describe('AgentMcpBridge helpers', () => {
-  it('derives MCP port and validates Host / Origin headers', () => {
-    expect(deriveLocalMcpPort(17580)).toBe(17581);
-    expect(deriveLocalMcpPort(65535)).toBe(65534);
-    expect(deriveLocalMcpPort(0)).toBe(0);
-
+  it('validates Host / Origin headers', () => {
     expect(isAllowedLoopbackHost('127.0.0.1:17581')).toBe(true);
     expect(isAllowedLoopbackHost('localhost:17581')).toBe(true);
     expect(isAllowedLoopbackHost('[::1]:17581')).toBe(true);
@@ -98,14 +94,16 @@ describe('AgentMcpBridge HTTP MCP integration', () => {
   let tmpDir: string;
   let sessionsRoot: string;
   let realSessionPath: string;
-  let auth: RemoteAuthManager;
+  let auth: LocalBridgeAuthManager;
   let backend: OmpBackendService;
   let bridge: AgentMcpBridge;
   let port: number;
   let token: string;
-  let deviceId: string;
+  let agentId: string;
   let broadcasts: Array<{ channel: string; payload: unknown; target: string }>;
   let online: Map<string, { cwd: string }>;
+  let acquireMock: ReturnType<typeof vi.fn>;
+  let acquireNewMock: ReturnType<typeof vi.fn>;
   let sendMock: ReturnType<typeof vi.fn>;
   let writeMock: ReturnType<typeof vi.fn>;
   let unpinMock: ReturnType<typeof vi.fn>;
@@ -138,6 +136,12 @@ describe('AgentMcpBridge HTTP MCP integration', () => {
       };
     });
 
+    acquireMock = vi.fn(async (sp, cwd) => {
+      online.set(sp, { cwd });
+    });
+    acquireNewMock = vi.fn(async (tempKey, cwd) => {
+      online.set(tempKey, { cwd });
+    });
     const fakePool: PoolLike = {
       get: (sp) => online.get(sp),
       onlinePaths: () => [...online.keys()],
@@ -145,12 +149,8 @@ describe('AgentMcpBridge HTTP MCP integration', () => {
       unpin: unpinMock,
       send: sendMock as PoolLike['send'],
       write: writeMock,
-      acquire: vi.fn(async (sp, cwd) => {
-        online.set(sp, { cwd });
-      }),
-      acquireNew: vi.fn(async (tempKey, cwd) => {
-        online.set(tempKey, { cwd });
-      }),
+      acquire: acquireMock,
+      acquireNew: acquireNewMock,
       evict: vi.fn((sp) => {
         online.delete(sp);
       }),
@@ -161,11 +161,11 @@ describe('AgentMcpBridge HTTP MCP integration', () => {
       }),
     };
 
-    auth = new RemoteAuthManager(tmpDir);
+    auth = new LocalBridgeAuthManager(tmpDir);
     await auth.init();
-    const created = await auth.createPluginToken('Antigravity');
+    const created = await auth.createAgentToken({ name: 'Antigravity', approvalMode: 'yolo' });
     token = created.deviceToken;
-    deviceId = created.device.id;
+    agentId = created.agent.id;
 
     backend = new OmpBackendService({
       userDataDir: tmpDir,
@@ -266,8 +266,25 @@ describe('AgentMcpBridge HTTP MCP integration', () => {
     expect(okPing.status).toBe(200);
     expect(okPing.json?.result).toEqual({});
 
-    // 吊销 PAT 后立即拒绝
-    await auth.revokeDevice(deviceId);
+    // 远程设备令牌无法调用本地控制桥（彻底隔离）
+    const remoteAuth = new RemoteAuthManager(tmpDir);
+    await remoteAuth.init();
+    const pairSess = remoteAuth.createPairingSession();
+    const { deviceToken: remoteDeviceToken } = await remoteAuth.redeemPairToken(
+      pairSess.pairToken,
+      'Phone',
+      'android',
+      '100.64.0.10',
+    );
+    const remoteRejected = await httpJsonRequest(port, '/mcp', {
+      method: 'POST',
+      token: remoteDeviceToken,
+      body: { jsonrpc: '2.0', id: 99, method: 'ping' },
+    });
+    expect(remoteRejected.status).toBe(401);
+
+    // 吊销 Agent 令牌后立即拒绝
+    await auth.revokeAgent(agentId);
     const revoked = await httpJsonRequest(port, '/mcp', {
       method: 'POST',
       token,
@@ -628,5 +645,115 @@ describe('AgentMcpBridge HTTP MCP integration', () => {
     });
     expect((badAbort.json?.result as { isError: boolean }).isError).toBe(true);
     expect((badAbort.json?.result as { content: Array<{ text: string }> }).content[0]!.text).toContain('sessions directory');
+  });
+
+  it('applies per-agent default approvalMode, model, and defaultCwd; allows valid overrides and falls back when requested model is missing', async () => {
+    const agentDir = path.join(tmpDir, 'agent-workspace');
+    fs.mkdirSync(agentDir, { recursive: true });
+    const created = await auth.createAgentToken({
+      name: 'CoderAgent',
+      approvalMode: 'write',
+      model: 'openai/gpt-5',
+      defaultCwd: agentDir,
+    });
+
+    const setModelCalls: Array<{ provider: string; modelId: string }> = [];
+    sendMock.mockImplementation(async (_sp: string, cmd: RpcCommand) => {
+      if (cmd.type === 'get_state') {
+        return { type: 'response', command: 'get_state', success: true, data: { sessionFile: realSessionPath } };
+      }
+      if (cmd.type === 'set_model') {
+        const m = cmd as { type: 'set_model'; provider: string; modelId: string };
+        setModelCalls.push({ provider: m.provider, modelId: m.modelId });
+        if (m.provider === 'ghost' && m.modelId === 'missing') {
+          return { type: 'response', command: 'set_model', success: false, error: 'Model not found' };
+        }
+        return { type: 'response', command: 'set_model', success: true, data: { provider: m.provider, id: m.modelId } };
+      }
+      return { type: 'response', command: cmd.type, success: true, data: {} };
+    });
+
+    // 1) 未传参数：全部使用该 Agent 的默认配置（write + openai/gpt-5 + agentDir）
+    const r1 = await httpJsonRequest(port, '/mcp', {
+      method: 'POST',
+      token: created.deviceToken,
+      body: {
+        jsonrpc: '2.0',
+        id: 60,
+        method: 'tools/call',
+        params: { name: 'omp_open_session', arguments: {} },
+      },
+    });
+    const d1 = JSON.parse((r1.json?.result as { content: Array<{ text: string }> }).content[0]!.text) as Record<string, unknown>;
+    expect(d1.cwd).toBe(path.resolve(agentDir));
+    expect(d1.approvalMode).toBe('write');
+    expect(d1.model).toBe('openai/gpt-5');
+    expect(acquireNewMock).toHaveBeenLastCalledWith(expect.any(String), path.resolve(agentDir), 'write', undefined, [], expect.anything());
+    expect(setModelCalls).toEqual([{ provider: 'openai', modelId: 'gpt-5' }]);
+
+    // 2) 外部显式指定了不存在的模型与非法权限模式：自动回退为该 Agent 的默认配置
+    setModelCalls.length = 0;
+    const r2 = await httpJsonRequest(port, '/mcp', {
+      method: 'POST',
+      token: created.deviceToken,
+      body: {
+        jsonrpc: '2.0',
+        id: 61,
+        method: 'tools/call',
+        params: {
+          name: 'omp_open_session',
+          arguments: { approvalMode: 'invalid-mode', model: 'ghost/missing' },
+        },
+      },
+    });
+    const d2 = JSON.parse((r2.json?.result as { content: Array<{ text: string }> }).content[0]!.text) as Record<string, unknown>;
+    expect(d2.approvalMode).toBe('write');
+    expect(d2.model).toBe('openai/gpt-5');
+    expect(String(d2.modelFallback ?? '')).toContain('openai/gpt-5');
+    expect(setModelCalls).toEqual([
+      { provider: 'ghost', modelId: 'missing' },
+      { provider: 'openai', modelId: 'gpt-5' },
+    ]);
+
+    // 3) 外部显式指定合法模型与合法权限模式：允许覆盖
+    setModelCalls.length = 0;
+    const r3 = await httpJsonRequest(port, '/mcp', {
+      method: 'POST',
+      token: created.deviceToken,
+      body: {
+        jsonrpc: '2.0',
+        id: 62,
+        method: 'tools/call',
+        params: {
+          name: 'omp_open_session',
+          arguments: { approvalMode: 'always-ask', model: 'anthropic/claude-opus-4' },
+        },
+      },
+    });
+    const d3 = JSON.parse((r3.json?.result as { content: Array<{ text: string }> }).content[0]!.text) as Record<string, unknown>;
+    expect(d3.approvalMode).toBe('always-ask');
+    expect(d3.model).toBe('anthropic/claude-opus-4');
+    expect(d3.modelFallback).toBeUndefined();
+    expect(setModelCalls).toEqual([{ provider: 'anthropic', modelId: 'claude-opus-4' }]);
+
+    // 4) 在线修改该 Agent 默认配置（不换令牌）：下次不传参立即生效
+    await auth.updateAgent(created.agent.id, {
+      approvalMode: 'always-ask-cached',
+      model: 'google/gemini-2.5-pro',
+    });
+    setModelCalls.length = 0;
+    const r4 = await httpJsonRequest(port, '/mcp', {
+      method: 'POST',
+      token: created.deviceToken,
+      body: {
+        jsonrpc: '2.0',
+        id: 63,
+        method: 'tools/call',
+        params: { name: 'omp_open_session', arguments: {} },
+      },
+    });
+    const d4 = JSON.parse((r4.json?.result as { content: Array<{ text: string }> }).content[0]!.text) as Record<string, unknown>;
+    expect(d4.approvalMode).toBe('always-ask-cached');
+    expect(d4.model).toBe('google/gemini-2.5-pro');
   });
 });

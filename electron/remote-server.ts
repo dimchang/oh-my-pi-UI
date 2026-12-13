@@ -318,11 +318,6 @@ export class RemoteServer {
       return { hosts: [...new Set(this.opts.testBindHosts)] };
     }
     const cfg = this.opts.auth.getConfigSync();
-    // 只要服务总开关开启，始终绑定本机回环 127.0.0.1（供本机插件/MCP/外部智能体调用）；
-    // 远程网络暴露（关闭 / 仅 Tailscale / 局域网+Tailscale）与其叠加共存，互不冲突，且严禁 0.0.0.0。
-    if (cfg.bindMode === 'localhost-only') {
-      return { hosts: ['127.0.0.1'] };
-    }
     const tsCandidates = candidates.filter((c) => c.kind === 'tailscale');
     const lanCandidates = candidates.filter((c) => c.kind === 'lan');
 
@@ -333,12 +328,9 @@ export class RemoteServer {
 
     if (cfg.bindMode === 'tailscale-only') {
       if (!pickedTs) {
-        return {
-          hosts: ['127.0.0.1'],
-          warning: '未检测到已连接的 Tailscale IPv4 接口，当前仅监听本机 127.0.0.1（拒绝降级监听 0.0.0.0）',
-        };
+        throw new Error('未检测到已连接的 Tailscale IPv4 接口，无法开启远程访问（严禁降级监听 0.0.0.0）');
       }
-      return { hosts: ['127.0.0.1', pickedTs] };
+      return { hosts: [pickedTs] };
     }
 
     const pickedLan =
@@ -348,12 +340,9 @@ export class RemoteServer {
 
     const remoteHosts = [pickedLan, pickedTs].filter((x): x is string => Boolean(x));
     if (remoteHosts.length === 0) {
-      return {
-        hosts: ['127.0.0.1'],
-        warning: '未检测到可用的局域网或 Tailscale IPv4 接口，当前仅监听本机 127.0.0.1（拒绝降级监听 0.0.0.0）',
-      };
+      throw new Error('未检测到可用的局域网或 Tailscale IPv4 接口，无法开启远程访问（严禁降级监听 0.0.0.0）');
     }
-    return { hosts: [...new Set(['127.0.0.1', ...remoteHosts])] };
+    return { hosts: [...new Set(remoteHosts)] };
   }
 
   async start(): Promise<RemoteStatusSnapshot> {
@@ -368,7 +357,17 @@ export class RemoteServer {
     const cfg = await this.opts.auth.loadConfig();
     const candidates = await this.detectNetworkCandidates();
 
-    const { hosts, warning } = this.resolveBindHosts(candidates);
+    let hosts: string[];
+    let warning: string | undefined;
+    try {
+      const resolved = this.resolveBindHosts(candidates);
+      hosts = resolved.hosts;
+      warning = resolved.warning;
+    } catch (e) {
+      this.lastError = e instanceof Error ? e.message : String(e);
+      this.emitStatus();
+      throw e;
+    }
 
     const tlsCtx = await this.opts.auth.loadActiveTlsContext(hosts);
     this.activeTls = tlsCtx;
@@ -792,9 +791,20 @@ export class RemoteServer {
 
       // 3. 核销配对码
       if (method === 'POST' && pathname === '/api/pair') {
-        const body = await readJsonBody<{ pairToken?: string; deviceName?: string; platform?: RemoteClientPlatform }>(req);
-        const platform: RemoteClientPlatform =
-          body.platform === 'web' ? 'web' : body.platform === 'plugin' ? 'plugin' : 'android';
+        const body = await readJsonBody<{ pairToken?: string; deviceName?: string; platform?: string }>(req);
+        const rawPlatform = typeof body.platform === 'string' ? body.platform.trim() : '';
+        if (rawPlatform === 'plugin') {
+          sendJson(res, 400, {
+            ok: false,
+            error: '远程配对仅支持 Android 与手机浏览器，外部智能体请前往 PC 端「设置 → 本地控制桥」生成令牌',
+          });
+          return;
+        }
+        if (rawPlatform && rawPlatform !== 'android' && rawPlatform !== 'web') {
+          sendJson(res, 400, { ok: false, error: `不支持的客户端平台：${rawPlatform}` });
+          return;
+        }
+        const platform: RemoteClientPlatform = rawPlatform === 'web' ? 'web' : 'android';
         try {
           const { device, deviceToken } = await this.opts.auth.redeemPairToken(
             String(body.pairToken ?? ''),

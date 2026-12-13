@@ -348,65 +348,34 @@ describe('RemoteServer (HTTPS + WSS integration)', () => {
     }
   });
 
-  it('supports localhost-only bindMode and plugin platform pairing without LAN/Tailscale', async () => {
-    const localServer = new RemoteServer({
+  it('normalizes legacy localhost-only bindMode to tailscale-only and fails clearly without remote NICs (never silently binds 127.0.0.1)', async () => {
+    const strictServer = new RemoteServer({
       auth,
       backend,
-      uiVersion: '0.6.11',
+      uiVersion: '0.6.17',
       staticDir,
       testPort: 0,
     });
-    await auth.updateConfig({ enabled: true, bindMode: 'localhost-only' });
-    await localServer.start();
-    try {
-      const bound = localServer.getBoundPorts();
-      expect(bound).toHaveLength(1);
-      expect(bound[0]?.host).toBe('127.0.0.1');
-
-      const snap = localServer.getStatusSnapshot();
-      expect(snap.endpoints[0]?.kind).toBe('localhost');
-      expect(snap.endpoints[0]?.origin).toBe(`https://127.0.0.1:${bound[0]!.port}`);
-
-      const pairing = await localServer.createPairingInfo();
-      expect(pairing.payload.endpoints).toHaveLength(1);
-      expect(pairing.payload.endpoints[0]?.kind).toBe('localhost');
-
-      const pairResp = await httpsRequest(`${snap.endpoints[0]!.origin}/api/pair`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ pairToken: pairing.pairCode, deviceName: 'Antigravity', platform: 'plugin' }),
-      });
-      expect(pairResp.status).toBe(200);
-      expect(pairResp.headers['set-cookie']).toBeUndefined();
-      const parsed = JSON.parse(pairResp.body.toString('utf8')) as { ok: boolean; deviceToken: string };
-      expect(parsed.ok).toBe(true);
-      expect(parsed.deviceToken.length).toBeGreaterThan(20);
-      expect(auth.listDevices().some((d) => d.platform === 'plugin' && d.name === 'Antigravity')).toBe(true);
-    } finally {
-      await localServer.stopInternal();
-    }
+    vi.spyOn(strictServer, 'detectNetworkCandidates').mockResolvedValueOnce([]);
+    await auth.updateConfig({ enabled: true, bindMode: 'localhost-only' as never });
+    expect(auth.getConfigSync().bindMode).toBe('tailscale-only');
+    await expect(strictServer.start()).rejects.toThrow(/未检测到已连接的 Tailscale IPv4 接口/);
+    expect(strictServer.isRunning()).toBe(false);
+    expect(strictServer.getBoundPorts()).toEqual([]);
   });
 
-  it('always keeps 127.0.0.1 listening alongside tailscale-only and falls back cleanly when Tailscale is absent', async () => {
-    const fallbackServer = new RemoteServer({
-      auth,
-      backend,
-      uiVersion: '0.6.11',
-      staticDir,
-      testPort: 0,
+  it('rejects pairing platform=plugin with 400 and does not issue any remote device', async () => {
+    const pairing = await server.createPairingInfo();
+    const pairResp = await httpsRequest(`${baseUrl}/api/pair`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pairToken: pairing.pairCode, deviceName: 'FakePlugin', platform: 'plugin' }),
     });
-    // 模拟当前无 Tailscale 网卡：仍保底监听 127.0.0.1 并给出温和警告，不拖垮本机插件
-    vi.spyOn(fallbackServer, 'detectNetworkCandidates').mockResolvedValueOnce([]);
-    await auth.updateConfig({ enabled: true, bindMode: 'tailscale-only' });
-    const snap = await fallbackServer.start();
-    try {
-      expect(snap.running).toBe(true);
-      expect(fallbackServer.getBoundPorts().map((b) => b.host)).toEqual(['127.0.0.1']);
-      expect(snap.lastWarning).toMatch(/127\.0\.0\.1/);
-      expect(snap.lastError).toBeUndefined();
-    } finally {
-      await fallbackServer.stopInternal();
-    }
+    expect(pairResp.status).toBe(400);
+    const body = JSON.parse(pairResp.body.toString('utf8')) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toContain('本地控制桥');
+    expect(auth.listDevices()).toHaveLength(0);
   });
 
   it('omits localhost from QR PairingPayload when a remote endpoint is also present', async () => {

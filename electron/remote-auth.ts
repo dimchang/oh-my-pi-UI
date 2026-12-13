@@ -30,7 +30,7 @@ import type {
   RemoteDeviceInfo,
 } from '../src/shared/remote-types';
 
-const VALID_BIND_MODES = new Set<RemoteBindMode>(['localhost-only', 'tailscale-only', 'lan-and-tailscale']);
+const VALID_BIND_MODES = new Set<RemoteBindMode>(['tailscale-only', 'lan-and-tailscale']);
 
 function normalizeBindMode(raw: unknown, fallback: RemoteBindMode): RemoteBindMode {
   return typeof raw === 'string' && VALID_BIND_MODES.has(raw as RemoteBindMode)
@@ -234,6 +234,7 @@ export class RemoteAuthManager {
         return (
           typeof r.id === 'string' &&
           typeof r.name === 'string' &&
+          (r.platform === 'android' || r.platform === 'web') &&
           typeof r.tokenHash === 'string' &&
           typeof r.createdAt === 'number' &&
           typeof r.expiresAt === 'number'
@@ -436,8 +437,7 @@ export class RemoteAuthManager {
     this.pairLockedUntil = 0;
 
     const deviceToken = crypto.randomBytes(32).toString('hex');
-    const defaultName =
-      platform === 'android' ? 'Android 设备' : platform === 'plugin' ? '外部插件' : '手机浏览器';
+    const defaultName = platform === 'android' ? 'Android 设备' : '手机浏览器';
     const cleanName = (deviceName || defaultName).trim().slice(0, 64);
     const record: StoredDeviceRecord = {
       id: `dev-${crypto.randomUUID()}`,
@@ -452,45 +452,6 @@ export class RemoteAuthManager {
     this.devices.push(record);
     await this.saveDevices();
     return { device: record, deviceToken };
-  }
-
-  /**
-   * 为本机外部智能体 / MCP 客户端签发 90 天滑动有效访问令牌（支持轮换）。
-   * 磁盘仅保存 token 的 SHA-256 哈希；明文仅在创建时返回一次，且可在已配对设备列表中独立吊销。
-   */
-  async createPluginToken(
-    deviceName = 'Antigravity',
-    remoteIp = '127.0.0.1',
-  ): Promise<{ device: RemoteDeviceInfo; deviceToken: string }> {
-    await this.init();
-    const now = this.nowFn();
-    const deviceToken = crypto.randomBytes(32).toString('hex');
-    const cleanName = (deviceName || '外部智能体').trim().slice(0, 64) || '外部智能体';
-    const record: StoredDeviceRecord = {
-      id: `dev-${crypto.randomUUID()}`,
-      name: cleanName,
-      platform: 'plugin',
-      tokenHash: sha256Hex(deviceToken),
-      createdAt: now,
-      expiresAt: now + DEVICE_TOKEN_TTL_MS,
-      lastSeenAt: now,
-      lastIp: remoteIp,
-    };
-    this.devices.push(record);
-    await this.saveDevices();
-    return {
-      device: {
-        id: record.id,
-        name: record.name,
-        platform: record.platform,
-        createdAt: record.createdAt,
-        expiresAt: record.expiresAt,
-        lastSeenAt: record.lastSeenAt,
-        lastIp: record.lastIp,
-        online: false,
-      },
-      deviceToken,
-    };
   }
 
   private recordPairFail(now: number): void {

@@ -81,11 +81,8 @@ export interface SubagentJob {
 export interface TextPart {
   kind: 'text';
   text: string;
-  /** 过程说明（中间叙述）：该文本块在 content[] 里排在首个 toolCall 之前。
-   *  实测 1554 条 assistant 消息：371 条"文本在工具前"（均为中间叙述）、0 条"文本在工具后"、
-   *  19 条"纯文本无工具"（最终回答）。故以 content[] 源顺序判定，渲染时默认折叠。
-   *  判定必须在解析源顺序时完成 —— mergeContentAndTools 会把全部 text 移到 tool 卡之后，
-   *  渲染顺序已丢失原始位置（详见 ChatView 折叠渲染）。 */
+  /** 元信息：该文本块与 toolCall 同处一条 assistant 消息（通常为中间计划/阶段结论/过渡说明）。
+   *  渲染层按时间线分段展示所有可见 text（不再折叠隐藏），此字段仅保留源结构元信息。 */
   narration?: boolean;
 }
 export interface ThinkingPart { kind: 'thinking'; text: string; }
@@ -350,9 +347,9 @@ interface AppState {
   /** 配置页是否打开（全屏 overlay） */
   settingsOpen: boolean;
   /** 配置页左侧当前选中标签 */
-  settingsTab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'remote';
+  settingsTab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'local-bridge' | 'remote';
   setSettingsOpen(v: boolean): void;
-  setSettingsTab(tab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'remote'): void;
+  setSettingsTab(tab: 'system' | 'agent' | 'context' | 'model' | 'wecom' | 'feishu' | 'local-bridge' | 'remote'): void;
   /** 远程访问状态（桌面端状态栏徽标 & 设置页共享） */
   remoteStatus: RemoteStatusSnapshot | null;
   /** workpaces.json 乐观并发版本号 */
@@ -634,11 +631,7 @@ function contentToParts(msg: AgentMessage): MessagePart[] {
     return t ? [{ kind: 'text', text: t }] : [];
   }
   const content = Array.isArray(msg.content) ? msg.content : [];
-  // 该消息是否含 toolCall：含 ⇒ 其中的文本块全是过程说明（中间叙述），渲染时默认折叠。
-  // 实测本项目全部会话 1554 条 assistant 消息：371 条"文本 + toolCall"（文本恒在 toolCall 之前）、
-  // 0 条"文本在 toolCall 之后"、19 条"纯文本无 toolCall"（=最终回答）。
-  // 判定必须在此处（源内容层）完成：mergeContentAndTools 会把全部 text 移到 tool 卡之后，
-  // 渲染顺序丢失原始位置；历史回放也只走 contentToParts，不经 merge。
+  // 元信息标记：该消息是否含 toolCall（保留源结构信息；渲染层所有正文 text 均按时间线直接展示，不再折叠）。
   const hasToolCall = content.some((c) => (c as { type?: string }).type === 'toolCall');
   const parts: MessagePart[] = [];
   for (const c of content) {
@@ -660,8 +653,9 @@ function contentToParts(msg: AgentMessage): MessagePart[] {
   return parts;
 }
 
-/** 将 content-derived parts 与已存在的 tool parts 合并，保持合理顺序：
- *  thinking 在前 → tool 卡在中 → text/output 在后。避免 message_update 重建 parts 时把 tool 卡弄丢。 */
+/** 将 content-derived parts 与已存在的 tool parts 合并，保持真实时间线顺序：
+ *  thinking 在前 → text（计划/中间结论）在中 → tool 卡在后（与历史回放及 tool_execution_start 追加顺序一致）。
+ *  避免 message_update / message_end 重建 parts 时把 tool 卡弄丢或把工具排到计划之前。 */
 function mergeContentAndTools(contentParts: MessagePart[], toolParts: ToolPart[]): MessagePart[] {
   if (toolParts.length === 0) return contentParts;
   const thinking: MessagePart[] = [];
@@ -670,14 +664,14 @@ function mergeContentAndTools(contentParts: MessagePart[], toolParts: ToolPart[]
     if (p.kind === 'thinking') thinking.push(p);
     else text.push(p);
   }
-  return [...thinking, ...toolParts, ...text];
+  return [...thinking, ...text, ...toolParts];
 }
 
 /**
  * omp 18.4.5+ / 18.13.2+ `set_event_filter({ messageUpdates: "delta" })` 增量合并。
  * delta 模式下 `message_update.message` 仅含 `{ role: "assistant" }`（无 `content[]`），
  * 增量片段落在 `frame.assistantMessageEvent`（`thinking_delta` / `text_delta` 等）。
- * 返回新 parts（保持 thinking → tool → text 顺序）；若事件不含可渲染文本增量则返回 null（跳过更新）。
+ * 返回新 parts（保持 thinking → text → tool 时间线顺序）；若事件不含可渲染文本增量则返回 null（跳过更新）。
  */
 function applyDeltaToParts(
   parts: MessagePart[],
@@ -704,7 +698,7 @@ function applyDeltaToParts(
     } else {
       thinking.push({ kind: 'thinking', text: delta });
     }
-    return [...thinking, ...tools, ...texts];
+    return [...thinking, ...texts, ...tools];
   }
 
   if (e.type === 'text_delta') {
@@ -714,7 +708,7 @@ function applyDeltaToParts(
     } else {
       texts.push({ kind: 'text', text: delta });
     }
-    return [...thinking, ...tools, ...texts];
+    return [...thinking, ...texts, ...tools];
   }
 
   return null;

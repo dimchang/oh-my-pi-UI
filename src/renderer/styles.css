@@ -4281,6 +4281,25 @@ body {
   border: 1px solid hsl(var(--border-200));
   background: hsl(var(--bg-200));
 }
+.local-bridge-agent-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid hsl(var(--border-200));
+  background: hsl(var(--bg-200));
+}
+.local-bridge-agent-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+.local-bridge-agent-editor {
+  padding-top: 10px;
+  border-top: 1px solid hsl(var(--border-200));
+}
 
 .remote-fs-modal {
   width: min(560px, 94vw);

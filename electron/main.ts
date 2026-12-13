@@ -36,11 +36,18 @@ import { FeishuBridge } from './feishu-bridge';
 import { OmpBackendService, WorkspacesConflictError } from './backend-service';
 import { RemoteAuthManager } from './remote-auth';
 import { RemoteServer } from './remote-server';
-import { AgentMcpBridge, deriveLocalMcpPort } from './agent-mcp-bridge';
+import { LocalBridgeAuthManager } from './local-bridge-auth';
+import { AgentMcpBridge } from './agent-mcp-bridge';
 import { IPC, type WecomBridgeConfig, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type HookFileConfig, type HookFileInfo, type CustomCssConfig, type AutomationsFile, type AutomationRun, type FilePreview } from '../src/shared/ipc-channels';
 import { classifyPreviewKind, PREVIEW_MAX_BYTES } from '../src/shared/preview-files';
 import type { RpcCommand, ModelInfo } from '../src/shared/rpc-types';
-import type { RemoteConfig, RemoteEventEnvelope, RemoteStatusSnapshot } from '../src/shared/remote-types';
+import type {
+  LocalBridgeAgentInput,
+  LocalBridgeConfig,
+  LocalBridgeStatusSnapshot,
+  RemoteConfig,
+  RemoteEventEnvelope,
+} from '../src/shared/remote-types';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
@@ -112,8 +119,9 @@ let pool: OmpProcessPool | null = null;
 let backendService: OmpBackendService | null = null;
 let remoteAuth: RemoteAuthManager | null = null;
 let remoteServer: RemoteServer | null = null;
+let localBridgeAuth: LocalBridgeAuthManager | null = null;
 let agentMcpBridge: AgentMcpBridge | null = null;
-let mcpLastError: string | undefined;
+let localBridgeLastError: string | undefined;
 let tray: Tray | null = null;
 let powerSaveId: number | null = null;
 let forceQuit = false;
@@ -569,45 +577,41 @@ function resizeImageWithNativeImage(bytes: Buffer, ext: string): { data: Buffer;
   return { data: bytes, ext };
 }
 
-function enrichRemoteStatus(snap: RemoteStatusSnapshot): RemoteStatusSnapshot {
-  if (agentMcpBridge?.isRunning()) {
-    return {
-      ...snap,
-      mcpPort: agentMcpBridge.getPort(),
-      mcpUrl: agentMcpBridge.getMcpUrl(),
-      mcpError: undefined,
-    };
-  }
-  return mcpLastError ? { ...snap, mcpError: mcpLastError } : snap;
+function getLocalBridgeSnapshot(): LocalBridgeStatusSnapshot {
+  const cfg = localBridgeAuth?.getConfigSync() ?? { enabled: false, port: 17581 };
+  const running = agentMcpBridge?.isRunning() ?? false;
+  return {
+    enabled: cfg.enabled,
+    running,
+    port: cfg.port,
+    actualPort: running ? agentMcpBridge?.getPort() : undefined,
+    mcpUrl: running ? agentMcpBridge?.getMcpUrl() : undefined,
+    lastError: localBridgeLastError,
+    agents: localBridgeAuth?.listAgents() ?? [],
+    config: cfg,
+  };
 }
 
-async function syncMcpBridgeWithRemote(): Promise<void> {
-  if (!agentMcpBridge || !remoteServer || !remoteAuth) return;
-  if (remoteServer.isRunning()) {
-    const basePort = remoteServer.getBoundPorts()[0]?.port ?? remoteAuth.getConfigSync().port;
-    const mcpPort = deriveLocalMcpPort(basePort);
-    mcpLastError = undefined;
+function broadcastLocalBridgeStatus(): LocalBridgeStatusSnapshot {
+  const snap = getLocalBridgeSnapshot();
+  sendToRenderer(IPC.LocalBridgeStatusChanged, snap);
+  return snap;
+}
+
+async function syncLocalBridgeServer(): Promise<void> {
+  if (!agentMcpBridge || !localBridgeAuth) return;
+  const cfg = localBridgeAuth.getConfigSync();
+  if (cfg.enabled) {
+    localBridgeLastError = undefined;
     try {
-      await agentMcpBridge.start(mcpPort);
+      await agentMcpBridge.start(cfg.port);
     } catch (e) {
-      const code = (e as NodeJS.ErrnoException | undefined)?.code;
-      if (code === 'EADDRINUSE' && mcpPort !== 0) {
-        appendDiag(`[mcp-bridge] port 127.0.0.1:${mcpPort} in use, falling back to ephemeral port`);
-        try {
-          const actual = await agentMcpBridge.start(0);
-          appendDiag(`[mcp-bridge] fallback listening on http://127.0.0.1:${actual}/mcp`);
-          return;
-        } catch (fallbackErr) {
-          mcpLastError = fallbackErr instanceof Error ? fallbackErr.message : String(fallbackErr);
-          appendDiag(`[mcp-bridge] fallback start failed: ${mcpLastError}`);
-          return;
-        }
-      }
-      mcpLastError = e instanceof Error ? e.message : String(e);
-      appendDiag(`[mcp-bridge] start on 127.0.0.1:${mcpPort} failed: ${mcpLastError}`);
+      localBridgeLastError = e instanceof Error ? e.message : String(e);
+      appendDiag(`[local-bridge] start on 127.0.0.1:${cfg.port} failed: ${localBridgeLastError}`);
+      throw e;
     }
   } else {
-    mcpLastError = undefined;
+    localBridgeLastError = undefined;
     await agentMcpBridge.stop().catch(() => undefined);
   }
 }
@@ -812,7 +816,7 @@ function registerIpc(): void {
   ipcMain.handle(IPC.RemoteGetStatus, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
     await remoteServer.detectNetworkCandidates();
-    return enrichRemoteStatus(remoteServer.getStatusSnapshot());
+    return remoteServer.getStatusSnapshot();
   });
   ipcMain.handle(IPC.RemoteSaveConfig, async (_e, patch: Partial<RemoteConfig>) => {
     if (!remoteAuth || !remoteServer) throw new Error('remote not initialized');
@@ -828,14 +832,21 @@ function registerIpc(): void {
 
     if (needRestart) {
       if (next.enabled) {
-        await remoteServer.start();
+        try {
+          await remoteServer.start();
+        } catch (e) {
+          // 启动失败时回退开关状态，避免重启后残留误开启
+          await remoteAuth.updateConfig({ enabled: false });
+          syncRemoteRuntimeGuards();
+          sendToRenderer(IPC.RemoteStatusChanged, remoteServer.getStatusSnapshot());
+          throw e;
+        }
       } else {
         await remoteServer.stopInternal();
       }
-      await syncMcpBridgeWithRemote();
     }
     syncRemoteRuntimeGuards();
-    const snap = enrichRemoteStatus(remoteServer.getStatusSnapshot());
+    const snap = remoteServer.getStatusSnapshot();
     sendToRenderer(IPC.RemoteStatusChanged, snap);
     return snap;
   });
@@ -843,46 +854,86 @@ function registerIpc(): void {
     if (!remoteServer) throw new Error('remoteServer not initialized');
     return await remoteServer.createPairingInfo();
   });
-  ipcMain.handle(IPC.RemoteCreatePluginToken, async (_e, deviceName?: string) => {
-    if (!remoteAuth || !remoteServer) throw new Error('remote not initialized');
-    if (!remoteServer.isRunning()) {
-      throw new Error('请先开启远程服务再生成 Agent / MCP 令牌');
-    }
-    if (!agentMcpBridge?.isRunning() || !agentMcpBridge.getMcpUrl()) {
-      throw new Error(`本机 MCP 服务未启动${mcpLastError ? `：${mcpLastError}` : ''}，无法签发令牌`);
-    }
-    const created = await remoteAuth.createPluginToken(String(deviceName ?? 'Antigravity'));
-    sendToRenderer(IPC.RemoteStatusChanged, enrichRemoteStatus(remoteServer.getStatusSnapshot()));
-    return {
-      ...created,
-      mcpUrl: agentMcpBridge.getMcpUrl(),
-    };
-  });
   ipcMain.handle(IPC.RemoteRevokeDevice, async (_e, deviceId: string) => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
-    return enrichRemoteStatus(await remoteServer.revokeDeviceAndKick(String(deviceId ?? '')));
+    return await remoteServer.revokeDeviceAndKick(String(deviceId ?? ''));
   });
   ipcMain.handle(IPC.RemoteRevokeAllDevices, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
-    await agentMcpBridge?.stop().catch(() => undefined);
-    const snap = enrichRemoteStatus(await remoteServer.killSwitch());
+    const snap = await remoteServer.killSwitch();
     syncRemoteRuntimeGuards();
     sendToRenderer(IPC.RemoteStatusChanged, snap);
     return snap;
   });
   ipcMain.handle(IPC.RemoteRegenerateCert, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
-    return enrichRemoteStatus(await remoteServer.regenerateCertAndKickAll());
+    return await remoteServer.regenerateCertAndKickAll();
   });
   ipcMain.handle(IPC.RemoteRenewCertSan, async () => {
     if (!remoteAuth || !remoteServer) throw new Error('remote not initialized');
     const hosts = remoteServer.getBoundPorts().map((b) => b.host);
     await remoteAuth.renewCertSan(hosts.length ? hosts : ['127.0.0.1']);
-    return enrichRemoteStatus(await remoteServer.reloadTlsContext());
+    return await remoteServer.reloadTlsContext();
   });
   ipcMain.handle(IPC.RemoteReloadCustomCert, async () => {
     if (!remoteServer) throw new Error('remoteServer not initialized');
-    return enrichRemoteStatus(await remoteServer.reloadTlsContext());
+    return await remoteServer.reloadTlsContext();
+  });
+
+  // ---- 本地控制桥管理（仅桌面端，与远程访问彻底隔离） ----
+  ipcMain.handle(IPC.LocalBridgeGetStatus, async () => {
+    if (!localBridgeAuth) throw new Error('localBridge not initialized');
+    await localBridgeAuth.init();
+    return getLocalBridgeSnapshot();
+  });
+  ipcMain.handle(IPC.LocalBridgeSaveConfig, async (_e, patch: Partial<LocalBridgeConfig>) => {
+    if (!localBridgeAuth || !agentMcpBridge) throw new Error('localBridge not initialized');
+    await localBridgeAuth.init();
+    const prev = localBridgeAuth.getConfigSync();
+    const next = await localBridgeAuth.updateConfig(patch ?? {});
+    const needRestart = next.enabled !== prev.enabled || next.port !== prev.port;
+
+    if (needRestart) {
+      try {
+        await syncLocalBridgeServer();
+      } catch (e) {
+        if (next.enabled && !agentMcpBridge.isRunning()) {
+          await localBridgeAuth.updateConfig({ enabled: false });
+        }
+        broadcastLocalBridgeStatus();
+        throw e;
+      }
+    }
+    return broadcastLocalBridgeStatus();
+  });
+  ipcMain.handle(IPC.LocalBridgeCreateAgent, async (_e, input?: LocalBridgeAgentInput) => {
+    if (!localBridgeAuth || !agentMcpBridge) throw new Error('localBridge not initialized');
+    await localBridgeAuth.init();
+    const created = await localBridgeAuth.createAgentToken(input ?? {});
+    broadcastLocalBridgeStatus();
+    const cfg = localBridgeAuth.getConfigSync();
+    return {
+      ...created,
+      mcpUrl: agentMcpBridge.getMcpUrl() ?? `http://127.0.0.1:${cfg.port}/mcp`,
+    };
+  });
+  ipcMain.handle(IPC.LocalBridgeUpdateAgent, async (_e, agentId: string, patch: LocalBridgeAgentInput) => {
+    if (!localBridgeAuth) throw new Error('localBridge not initialized');
+    await localBridgeAuth.updateAgent(String(agentId ?? ''), patch ?? {});
+    return broadcastLocalBridgeStatus();
+  });
+  ipcMain.handle(IPC.LocalBridgeRevokeAgent, async (_e, agentId: string) => {
+    if (!localBridgeAuth) throw new Error('localBridge not initialized');
+    await localBridgeAuth.revokeAgent(String(agentId ?? ''));
+    return broadcastLocalBridgeStatus();
+  });
+  ipcMain.handle(IPC.LocalBridgeRevokeAll, async () => {
+    if (!localBridgeAuth || !agentMcpBridge) throw new Error('localBridge not initialized');
+    localBridgeLastError = undefined;
+    await agentMcpBridge.stop().catch(() => undefined);
+    await localBridgeAuth.updateConfig({ enabled: false });
+    await localBridgeAuth.revokeAllAgents();
+    return broadcastLocalBridgeStatus();
   });
 
   // ---- 自定义标题栏 ----
@@ -924,6 +975,9 @@ app.whenReady().then(async () => {
   ompVersion = resolveOmpVersion(ompPath);
 
   const userDataDir = app.getPath('userData');
+  // 先初始化本地控制桥认证，完成旧 remote-devices.json 中 platform='plugin' 令牌的无损迁移
+  localBridgeAuth = new LocalBridgeAuthManager(userDataDir);
+  await localBridgeAuth.init();
   remoteAuth = new RemoteAuthManager(userDataDir);
   await remoteAuth.init();
 
@@ -1021,14 +1075,14 @@ app.whenReady().then(async () => {
     staticDir: path.join(__dirname, '../renderer'),
     devRendererUrl: process.env.ELECTRON_RENDERER_URL,
     onStatusChange: (status) => {
-      sendToRenderer(IPC.RemoteStatusChanged, enrichRemoteStatus(status));
+      sendToRenderer(IPC.RemoteStatusChanged, status);
     },
     log: (line) => appendDiag(line),
   });
 
   agentMcpBridge = new AgentMcpBridge({
     backend: backendService,
-    auth: remoteAuth,
+    auth: localBridgeAuth,
     sessionsRootDir: () => path.join(getAgentDir(), 'sessions'),
     getInfo: () => ({ uiVersion: UI_VERSION, ompVersion: ompVersion || 'unknown', ompPath }),
     log: (line) => appendDiag(line),
@@ -1108,17 +1162,27 @@ app.whenReady().then(async () => {
   createWindow();
   buildAppMenu();
 
-  // 若配置为启用远程访问，自动拉起 HTTPS/WSS 服务与本机 HTTP MCP 桥（启动失败仅记入 lastError，不阻塞桌面启动）
+  // 若配置为启用远程访问，自动拉起 HTTPS/WSS 服务（仅监听选定的远程网卡，不默认占用 127.0.0.1）
   if (remoteAuth.getConfigSync().enabled) {
     void remoteServer
       .start()
-      .then(async () => {
-        await syncMcpBridgeWithRemote();
+      .then(() => {
         syncRemoteRuntimeGuards();
-        sendToRenderer(IPC.RemoteStatusChanged, enrichRemoteStatus(remoteServer!.getStatusSnapshot()));
+        sendToRenderer(IPC.RemoteStatusChanged, remoteServer!.getStatusSnapshot());
       })
       .catch((e) => {
         appendDiag(`[remote] auto-start failed: ${e instanceof Error ? e.message : String(e)}`);
+      });
+  }
+
+  // 若配置为启用本地控制桥，独立拉起本机 127.0.0.1 HTTP MCP 服务
+  if (localBridgeAuth.getConfigSync().enabled) {
+    void syncLocalBridgeServer()
+      .then(() => {
+        broadcastLocalBridgeStatus();
+      })
+      .catch(() => {
+        broadcastLocalBridgeStatus();
       });
   }
 

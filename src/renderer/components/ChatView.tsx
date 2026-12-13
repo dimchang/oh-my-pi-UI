@@ -8,12 +8,12 @@ import { Icon } from './Icon';
 import { Minimap } from './Minimap';
 import { isPreviewable, previewFileName } from '../../shared/preview-files';
 import {
-  computeTurnStats,
+  buildTurnBlocks,
   formatTurnSummary,
   groupTurns,
-  splitTurnParts,
   stabilizeTurns,
   type Turn,
+  type TurnStats,
 } from '../utils/turn-view';
 
 /** 单条消息附件芯片：图片懒加载缩略图（进入视口才请求 data URL），文件走原芯片。
@@ -265,7 +265,7 @@ const MessageItem = React.memo(function MessageItem({ msg }: { msg: ChatMessage 
         {msg.steered ? (<><Icon name="guide" size={12} /> 引导 (mid-run)</>) : msg.queued ? (<><Icon name="queue" size={12} /> 排队</>) : (msg.role === 'user' ? '你' : 'MyPi')}{msg.error ? ' · 出错' : ''}
       </div>
       <div className="msg-body">
-        <TextParts parts={msg.parts.filter((p): p is TextPart => p.kind === 'text' && !p.narration)} />
+        <TextParts parts={msg.parts.filter((p): p is TextPart => p.kind === 'text')} />
         {msg.streaming && <span style={{ color: 'var(--text-faint)' }}>▍</span>}
       </div>
       {msg.role === 'user' && msg.attachments && msg.attachments.length > 0 && (
@@ -352,34 +352,92 @@ function liveFoldStatus(folded: MessagePart[]): string {
   return '处理中…';
 }
 
+function sameTurnStats(a: TurnStats, b: TurnStats): boolean {
+  return (
+    a.steps === b.steps
+    && a.thinkingTokens === b.thinkingTokens
+    && a.outputTokens === b.outputTokens
+    && a.durationMs === b.durationMs
+    && a.startAt === b.startAt
+    && a.endAt === b.endAt
+  );
+}
+
+/** 回合内单段折叠块（thinking + tool 调用）。
+ *  - 独立维护 open 状态，流式追加后续段落时已展开的历史段保持原状；
+ *  - 折叠态不挂载 children（大回合可达数百张 ToolCard，避免打开会话时建满 DOM）；
+ *  - React.memo 跳过已完成段落的重复渲染。 */
+const FoldBlockView = React.memo(
+  function FoldBlockView({
+    parts,
+    stats,
+    streaming,
+  }: {
+    parts: MessagePart[];
+    stats: TurnStats;
+    streaming: boolean;
+  }) {
+    const [open, setOpen] = useState(false);
+    const summary = formatTurnSummary(stats);
+    const liveHint = streaming ? liveFoldStatus(parts) : '';
+    return (
+      <details
+        className="thinking narration"
+        onToggle={(e) => setOpen(e.currentTarget.open)}
+      >
+        <summary>{streaming ? '⏳ ' : ''}{summary}{liveHint ? ` · ${liveHint}` : ''}</summary>
+        {open && (
+          <div className="thinking-body markdown">
+            {parts.map((p, i) => {
+              if (p.kind === 'thinking') return <div key={`think-${i}`} style={{ whiteSpace: 'pre-wrap' }}>{p.text}</div>;
+              if (p.kind === 'tool') return <ToolCard key={`tool-${p.toolCallId}`} tool={p} />;
+              return null;
+            })}
+          </div>
+        )}
+      </details>
+    );
+  },
+  (prev, next) =>
+    prev.streaming === next.streaming
+    && sameTurnStats(prev.stats, next.stats)
+    && prev.parts.length === next.parts.length
+    && prev.parts.every((p, i) => p === next.parts[i]),
+);
+
+/** 回合内单段正文块（中间计划、阶段结论或最终回答）。
+ *  - Fix B：流式期间 markdown 全量重解析按 300ms 节流，streaming 结束立即透传最终文本；
+ *  - 已完成的中间正文段在后续步骤流式推进时通过 memo 完全跳过重渲。 */
+const TextBlockView = React.memo(
+  function TextBlockView({ parts, streaming }: { parts: TextPart[]; streaming: boolean }) {
+    const throttled = useThrottledValue(parts, streaming ? 300 : 0);
+    const shown = streaming ? throttled : parts;
+    return <TextParts parts={shown} />;
+  },
+  (prev, next) =>
+    prev.streaming === next.streaming
+    && prev.parts.length === next.parts.length
+    && prev.parts.every((p, i) => p.text === next.parts[i]?.text),
+);
+
 /** 一个回合的 assistant 部分 —— 用户视角的「一个回答」。
  *
- *  渲染结构严格为：**一行**「思考过程」折叠条 → 详细最终回复。
- *  omp 一次 run 会产生成百条 assistant 消息（每次模型响应一条），全部折叠进这**同一条**折叠条
- *  （thinking / 工具卡 / 过程说明按原序展开可见），摘要行给出回合级汇总；最终回复留在折叠条外。 */
+ *  按时间线交替渲染：折叠段（连续 thinking / 工具卡）与常驻正文段（中间计划、阶段结论、最终回复）。
+ *  所有 text 均保留在折叠条外按原序展示，不再因触发 toolCall 被收走；纯思考/工具步骤仍合并折叠。 */
 const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMessage[] }) {
   const first = msgs[0]!;
   const streaming = msgs.some((m) => m.streaming);
-  const { folded, reply } = splitTurnParts(msgs, streaming);
-  // Fix B：流式期间 reply 的 markdown 全量重解析按 300ms 节流（光标等轻量更新仍每帧）；
-  // streaming 结束的瞬间用原始 reply 立即渲染最终文本（interval=0 透传）。
-  const throttledReply = useThrottledValue(reply, streaming ? 300 : 0);
-  const shownReply = streaming ? throttledReply : reply;
-  const summary = formatTurnSummary(computeTurnStats(msgs));
-  const liveHint = streaming ? liveFoldStatus(folded) : '';
+  const blocks = useMemo(() => buildTurnBlocks(msgs), [msgs]);
   const error = msgs.find((m) => m.error)?.error;
-  // 折叠体内大回合可达数百个 ToolCard —— 折叠状态下不挂载（`<details>` 的 children 仍会进 DOM），
-  // 展开才渲染，避免「打开会话把几百张工具卡全建出来」的卡顿。
-  const [open, setOpen] = useState(false);
 
-  // 本轮 write/edit 产出的可预览文件（排除失败工具）：将预览入口提到折叠条外
+  // 本轮 write/edit 已产出的可预览文件（排除运行中/失败工具）：实时把预览入口提到折叠条外
   const setPreviewPath = useApp((s) => s.setPreviewPath);
   const producedFiles = useMemo(() => {
     const seen = new Set<string>();
     const out: string[] = [];
     for (const m of msgs) {
       for (const p of m.parts) {
-        if (p.kind !== 'tool' || p.status === 'error') continue;
+        if (p.kind !== 'tool' || p.status !== 'done') continue;
         const name = p.toolName.toLowerCase();
         if (name !== 'write' && name !== 'edit') continue;
         const a = typeof p.args === 'object' && p.args !== null ? (p.args as Record<string, unknown>) : {};
@@ -402,29 +460,14 @@ const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMe
         MyPi{error ? ' · 出错' : ''}
       </div>
       <div className="msg-body">
-        {folded.length > 0 && (
-          <details
-            className="thinking narration"
-            onToggle={(e) => setOpen(e.currentTarget.open)}
-          >
-            <summary>{streaming ? '⏳ ' : ''}{summary}{liveHint ? ` · ${liveHint}` : ''}</summary>
-            {open && (
-              <div className="thinking-body markdown">
-                {folded.map((p, i) => {
-                  if (p.kind === 'thinking') return <div key={`think-${i}`} style={{ whiteSpace: 'pre-wrap' }}>{p.text}</div>;
-                  if (p.kind === 'tool') return <ToolCard key={`tool-${p.toolCallId}`} tool={p} />;
-                  return (
-                    <ReactMarkdown key={`nar-${i}`} remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
-                      {(p as TextPart).text}
-                    </ReactMarkdown>
-                  );
-                })}
-              </div>
-            )}
-          </details>
+        {blocks.map((b) =>
+          b.kind === 'fold' ? (
+            <FoldBlockView key={b.key} parts={b.parts} stats={b.stats} streaming={b.streaming} />
+          ) : (
+            <TextBlockView key={b.key} parts={b.parts} streaming={b.streaming} />
+          ),
         )}
-        <TextParts parts={shownReply} />
-        {!streaming && producedFiles.length > 0 && (
+        {producedFiles.length > 0 && (
           <div className="turn-files">
             <span className="turn-files-label">本轮生成 {producedFiles.length} 个文件</span>
             {producedFiles.map((p) => (

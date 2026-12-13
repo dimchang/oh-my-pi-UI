@@ -4,11 +4,14 @@
 
 import type { OmpFrame, RpcCommand, AgentMessage, ReplayMessage, ModelInfo } from './rpc-types';
 import type {
+  LocalBridgeAgentInput,
+  LocalBridgeConfig,
+  LocalBridgeStatusSnapshot,
+  LocalBridgeTokenResult,
   RemoteBrowseFsOptions,
   RemoteBrowseFsResult,
   RemoteConfig,
   RemotePairingInfo,
-  RemotePluginTokenResult,
   RemotePromptSentPayload,
   RemoteStatusSnapshot,
 } from './remote-types';
@@ -131,13 +134,21 @@ export const IPC = {
   RemoteGetStatus: 'remote:get-status',
   RemoteSaveConfig: 'remote:save-config',
   RemoteCreatePairing: 'remote:create-pairing',
-  RemoteCreatePluginToken: 'remote:create-plugin-token',
   RemoteRevokeDevice: 'remote:revoke-device',
   RemoteRevokeAllDevices: 'remote:revoke-all-devices',
   RemoteRegenerateCert: 'remote:regenerate-cert',
   RemoteRenewCertSan: 'remote:renew-cert-san',
   RemoteReloadCustomCert: 'remote:reload-custom-cert',
   RemoteStatusChanged: 'remote:status-changed',
+
+  // 本地控制桥（127.0.0.1 HTTP MCP，仅桌面端设置页管理，与远程访问彻底隔离）
+  LocalBridgeGetStatus: 'local-bridge:get-status',
+  LocalBridgeSaveConfig: 'local-bridge:save-config',
+  LocalBridgeCreateAgent: 'local-bridge:create-agent',
+  LocalBridgeUpdateAgent: 'local-bridge:update-agent',
+  LocalBridgeRevokeAgent: 'local-bridge:revoke-agent',
+  LocalBridgeRevokeAll: 'local-bridge:revoke-all',
+  LocalBridgeStatusChanged: 'local-bridge:status-changed',
 
   // 远程目录/文件浏览（供 RemoteFsModal 替代桌面 dialog.showOpenDialog）
   RemoteBrowseFs: 'remote:browse-fs',
@@ -747,13 +758,21 @@ export interface OmpApi {
   getRemoteStatus?(): Promise<RemoteStatusSnapshot>;
   saveRemoteConfig?(patch: Partial<RemoteConfig>): Promise<RemoteStatusSnapshot>;
   createRemotePairing?(): Promise<RemotePairingInfo>;
-  createRemotePluginToken?(deviceName?: string): Promise<RemotePluginTokenResult>;
   revokeRemoteDevice?(deviceId: string): Promise<RemoteStatusSnapshot>;
   revokeAllRemoteDevices?(): Promise<RemoteStatusSnapshot>;
   regenerateRemoteCert?(): Promise<RemoteStatusSnapshot>;
   renewRemoteCertSan?(): Promise<RemoteStatusSnapshot>;
   reloadCustomRemoteCert?(): Promise<RemoteStatusSnapshot>;
   onRemoteStatusChanged?(cb: (status: RemoteStatusSnapshot) => void): () => void;
+
+  // ---- 本地控制桥管理（仅桌面端可用，与远程访问彻底隔离） ----
+  getLocalBridgeStatus?(): Promise<LocalBridgeStatusSnapshot>;
+  saveLocalBridgeConfig?(patch: Partial<LocalBridgeConfig>): Promise<LocalBridgeStatusSnapshot>;
+  createLocalBridgeAgent?(input?: LocalBridgeAgentInput): Promise<LocalBridgeTokenResult>;
+  updateLocalBridgeAgent?(agentId: string, patch: LocalBridgeAgentInput): Promise<LocalBridgeStatusSnapshot>;
+  revokeLocalBridgeAgent?(agentId: string): Promise<LocalBridgeStatusSnapshot>;
+  revokeAllLocalBridgeAgents?(): Promise<LocalBridgeStatusSnapshot>;
+  onLocalBridgeStatusChanged?(cb: (status: LocalBridgeStatusSnapshot) => void): () => void;
 
   // ---- 远程目录浏览与多端协同事件 ----
   browseRemoteFs?(dirPath?: string, opts?: RemoteBrowseFsOptions): Promise<RemoteBrowseFsResult>;

@@ -1,14 +1,19 @@
 import type { ChatMessage, MessagePart, TextPart } from '../store';
 
 /**
- * 回合视图（turn view）—— 用户视角的「一问一答」聚合与内容切分。
+ * 回合视图（turn view）—— 用户视角的「一问一答」聚合与时间线分段。
  *
  * 背景（2026-09-13 实测本项目会话 JSONL）：omp 一次 agent run 会产出**多条** assistant 消息，
- * 每次模型响应独立成一条 —— 「思考 + 工具调用」若干条 + 最后一条「纯文本最终回答」。
- * 单条会话可含 480+ 条 assistant 消息（如 483 条），若逐条渲染就会出现用户抱怨的
- * 「每次思考过程一行」。故渲染以**回合**为单位：
+ * 每次模型响应独立成一条 —— 「思考 + 文本/计划 + 工具调用」若干条 + 最后一条「最终回答」。
+ * 单条会话可含 480+ 条 assistant 消息，若逐条折叠就会出现「每次思考过程一行」；
+ * 但若把所有中间文本都吞进折叠块，流式输出的计划、阶段结论与中间产物又会「一闪而过」。
  *
- *   [用户消息] → [一行折叠的思考过程（全部 thinking / 工具卡 / 过程说明）] → [详细的最终回复]
+ * 故渲染以**回合内时间线分段**为单位：
+ *
+ *   [用户消息] → [折叠：连续思考/工具] → [常驻：中间计划/结论] → [折叠：后续思考/工具] → [最终回复]
+ *
+ * - 全部 thinking 与工具调用按连续区段合并折叠（纯工具/思考的 480 步大回合仍只有 1 条折叠条）；
+ * - 全部可见正文 text（无论是否紧跟 toolCall）保留在折叠条外按原序展示，绝不闪现后消失。
  *
  * 本模块只做纯函数（不碰 React / DOM），便于用真实会话数据做单测。
  */
@@ -105,41 +110,129 @@ export function computeTurnStats(msgs: ChatMessage[]): TurnStats {
   return { steps: msgs.length, thinkingTokens, outputTokens, durationMs, startAt, endAt };
 }
 
-/** 把 parts 切成「折叠块」与「最终回答」两部分。
+/** 折叠段：一段连续的 thinking / tool 调用，在 UI 中收敛为单条可展开的「思考过程」。 */
+export interface TurnFoldBlock {
+  kind: 'fold';
+  /** 稳定 React key（基于首个贡献 part 的稳定标识：toolCallId 或消息内同类序号，不受前置段增删影响） */
+  key: string;
+  parts: MessagePart[];
+  stats: TurnStats;
+  /** 是否显示流式态（⏳ 与实时进度）：段内含运行中工具时恒为 true；纯思考段仅在回合末尾且流式中为 true */
+  streaming: boolean;
+}
+
+/** 正文段：一段连续的可见文本输出（中间计划、阶段结论、或最终回复），永不折叠。 */
+export interface TurnTextBlock {
+  kind: 'text';
+  /** 稳定 React key（基于首个贡献 text part 的消息 id + 消息内文本序号，不受前置段增删影响） */
+  key: string;
+  parts: TextPart[];
+  /** 来源消息仍在流式输出时为 true（不以 isLast 门控，保证非末尾流式正文仍受 300ms Markdown 节流保护） */
+  streaming: boolean;
+}
+
+export type TurnBlock = TurnFoldBlock | TurnTextBlock;
+
+/** 把回合内所有 assistant 消息按时间线切成交替的「折叠段（thinking/tool）」与「正文段（text）」。
  *
- *  - 折叠块：全部 thinking、全部工具卡、以及**过程说明**（narration —— 与工具调用同处一条消息的文本）。
- *  - 最终回答：来自「不含工具调用」的纯文本消息的文本块。
- *
- *  兜底（重要）：若回合已结束（streaming=false）却没有任何可见回答 —— 模型最后一条是
- *  「过程说明 + 工具调用」后被打断（用户插话 / 停止 / 报错）—— 则把最后一条含文本消息的文本
- *  提升为可见回答，避免整个回合只剩一条折叠条、正文一个字看不到（2026-09-13 用户截图反馈）。
- *  流式期间不做提升，否则中途的过程说明会被当成最终回答一直挂在正文里。 */
-export function splitTurnParts(
-  msgs: ChatMessage[],
-  streaming: boolean,
-): { folded: MessagePart[]; reply: TextPart[] } {
-  const all = msgs.flatMap((m) => m.parts);
-  const visible = new Set<MessagePart>();
-  for (const p of all) {
-    if (p.kind === 'text' && !p.narration) visible.add(p);
-  }
-  if (visible.size === 0 && !streaming) {
-    for (let i = msgs.length - 1; i >= 0; i--) {
-      const texts = msgs[i]!.parts.filter(
-        (p): p is TextPart => p.kind === 'text' && p.text.trim() !== '',
-      );
-      if (texts.length === 0) continue;
-      for (const t of texts) visible.add(t);
-      break;
+ *  规则：
+ *  - 连续的 thinking / tool 合并进同一条折叠段，避免大回合拆出上百条折叠行；
+ *  - 任意非空白 text（包括中间计划、阶段结论、工具前说明与最终回复）独立成正文段常驻展示，
+ *    彻底杜绝「流式出来后触发 toolCall 一闪而过」的问题；
+ *  - 纯空白 text 不切分折叠段，避免视觉空白把相邻思考过程拆成两行；
+ *  - 每条 assistant 消息的用量/步数仅计入其首次贡献的折叠段，避免同一条 `[thinking, text, tool]`
+ *    消息在前后两段重复统计 tokens 与步数。 */
+export function buildTurnBlocks(msgs: ChatMessage[]): TurnBlock[] {
+  type RawFold = {
+    kind: 'fold';
+    key: string;
+    parts: MessagePart[];
+    statsMsgs: ChatMessage[];
+    hasStreamingMsg: boolean;
+    hasRunningTool: boolean;
+  };
+  type RawText = {
+    kind: 'text';
+    key: string;
+    parts: TextPart[];
+    hasStreamingMsg: boolean;
+  };
+
+  const raw: (RawFold | RawText)[] = [];
+  const countedForStats = new Set<ChatMessage>();
+
+  for (const m of msgs) {
+    let textOrd = 0;
+    let thinkOrd = 0;
+    for (const p of m.parts) {
+      if (p.kind === 'text') {
+        const ord = textOrd++;
+        if (p.text.trim() === '') continue;
+        const last = raw[raw.length - 1];
+        if (last && last.kind === 'text') {
+          last.parts.push(p);
+          if (m.streaming) last.hasStreamingMsg = true;
+        } else {
+          raw.push({
+            kind: 'text',
+            key: `text-${m.id}-${ord}`,
+            parts: [p],
+            hasStreamingMsg: Boolean(m.streaming),
+          });
+        }
+      } else {
+        const partKey = p.kind === 'tool'
+          ? `fold-tool-${m.id}-${p.toolCallId}`
+          : `fold-think-${m.id}-${thinkOrd++}`;
+        const last = raw[raw.length - 1];
+        let fold: RawFold;
+        if (last && last.kind === 'fold') {
+          fold = last;
+        } else {
+          fold = {
+            kind: 'fold',
+            key: partKey,
+            parts: [],
+            statsMsgs: [],
+            hasStreamingMsg: false,
+            hasRunningTool: false,
+          };
+          raw.push(fold);
+        }
+        fold.parts.push(p);
+        if (!countedForStats.has(m)) {
+          countedForStats.add(m);
+          fold.statsMsgs.push(m);
+        }
+        if (m.streaming) fold.hasStreamingMsg = true;
+        if (p.kind === 'tool' && p.status === 'running') fold.hasRunningTool = true;
+      }
     }
   }
-  const folded: MessagePart[] = [];
-  const reply: TextPart[] = [];
-  for (const p of all) {
-    if (p.kind === 'text' && visible.has(p)) reply.push(p);
-    else folded.push(p);
-  }
-  return { folded, reply };
+
+  return raw.map((b, idx): TurnBlock => {
+    const isLast = idx === raw.length - 1;
+    if (b.kind === 'text') {
+      return {
+        kind: 'text',
+        key: b.key,
+        parts: b.parts,
+        // 节流只看来源消息是否仍在流式输出（不以 isLast 门控）：
+        // 即使同条消息已存在 tool 卡使该 text 段不在末尾，流式增量仍须走 300ms 节流，
+        // 避免退化为每帧全量重解析 markdown。
+        streaming: b.hasStreamingMsg,
+      };
+    }
+    return {
+      kind: 'fold',
+      key: b.key,
+      parts: b.parts,
+      stats: computeTurnStats(b.statsMsgs),
+      // 含运行中工具的折叠段无论是否末尾都保持 streaming（显示 ⏳ 与实时进度）；
+      // 纯思考段仅在末尾时跟随 hasStreamingMsg，一旦同消息进入后续 text 段即收尾。
+      streaming: b.hasRunningTool || (isLast && b.hasStreamingMsg),
+    };
+  });
 }
 
 /** tokens 紧凑格式：<1k 原样，<10k 一位小数 k，<1M 整数 k，≥1M 两位小数 M。 */
@@ -167,7 +260,7 @@ export function formatElapsed(ms: number): string {
 /** 摘要行文案：`思考过程 · 39 步 · 思考 3.4k tokens · 生成 1.2k tokens · 45.3s · 19:30:12 → 19:38:45 · 总用时 8m33s`
  *  各项缺省则省略（如非推理模型无 thinkingTokens；旧会话消息无 timestamp 时无时间线段）。 */
 export function formatTurnSummary(s: TurnStats): string {
-  const out = [`思考过程 · ${s.steps} 步`];
+  const out = s.steps > 0 ? [`思考过程 · ${s.steps} 步`] : ['思考过程'];
   if (s.thinkingTokens > 0) out.push(`思考 ${formatTokens(s.thinkingTokens)} tokens`);
   if (s.outputTokens > 0) out.push(`生成 ${formatTokens(s.outputTokens)} tokens`);
   if (s.durationMs > 0) out.push(`${(s.durationMs / 1000).toFixed(1)}s`);

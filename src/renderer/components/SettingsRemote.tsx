@@ -10,7 +10,6 @@ import { useApp } from '../store';
 import type {
   RemoteBindMode,
   RemotePairingInfo,
-  RemotePluginTokenResult,
   RemoteStatusSnapshot,
 } from '../../shared/remote-types';
 
@@ -21,10 +20,6 @@ export const SettingsRemote: React.FC = () => {
   const [error, setError] = useState('');
   const [pairing, setPairing] = useState<RemotePairingInfo | null>(null);
   const [countdownSec, setCountdownSec] = useState(0);
-  const [pluginCreatorOpen, setPluginCreatorOpen] = useState(false);
-  const [pluginNameDraft, setPluginNameDraft] = useState('Antigravity');
-  const [createdPluginToken, setCreatedPluginToken] = useState<RemotePluginTokenResult | null>(null);
-  const [copiedHint, setCopiedHint] = useState('');
   const [confirmAction, setConfirmAction] = useState<'kill' | 'regen-cert' | null>(null);
 
   const [portDraft, setPortDraft] = useState('17580');
@@ -96,6 +91,7 @@ export const SettingsRemote: React.FC = () => {
       applySnap(snap);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
+      await refresh();
     } finally {
       setBusy(false);
     }
@@ -115,46 +111,6 @@ export const SettingsRemote: React.FC = () => {
     }
   };
 
-  const handleCreatePluginToken = async () => {
-    if (!window.omp.createRemotePluginToken) return;
-    setBusy(true);
-    setError('');
-    setCopiedHint('');
-    try {
-      const res = await window.omp.createRemotePluginToken(pluginNameDraft.trim() || 'Antigravity');
-      setCreatedPluginToken(res);
-      setPluginCreatorOpen(false);
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  const copyWithFeedback = async (text: string, label: string) => {
-    await window.omp.copyText(text);
-    setCopiedHint(`已复制${label}`);
-    window.setTimeout(() => setCopiedHint(''), 2000);
-  };
-
-  const resolvedMcpUrl = createdPluginToken?.mcpUrl || status?.mcpUrl || '';
-  const mcpSnippet = createdPluginToken && resolvedMcpUrl
-    ? JSON.stringify(
-        {
-          mcpServers: {
-            'omp-ui': {
-              url: resolvedMcpUrl,
-              headers: {
-                Authorization: `Bearer ${createdPluginToken.deviceToken}`,
-              },
-            },
-          },
-        },
-        null,
-        2,
-      )
-    : '';
-
   const cfg = status?.config;
   const tsCandidates = status?.candidates.filter((c) => c.kind === 'tailscale') ?? [];
   const lanCandidates = status?.candidates.filter((c) => c.kind === 'lan') ?? [];
@@ -164,15 +120,12 @@ export const SettingsRemote: React.FC = () => {
       <section className="settings-section">
         <h3 className="settings-section-title">远程服务状态（HTTPS + WSS · IPv4-only）</h3>
         <p className="settings-section-desc">
-          默认关闭。开启后始终监听本机 <code>127.0.0.1</code>（供本机插件 / 外部智能体调用），并可按需同时暴露到选定的 Tailscale / 局域网 IPv4 地址（严禁 0.0.0.0 泛监听）。
+          默认关闭。开启后仅监听选定的 Tailscale / 局域网 IPv4 地址（严禁 0.0.0.0 泛监听，不占用本机 127.0.0.1），供手机 App 与手机浏览器远程访问。本机外部智能体 / MCP 请前往左侧「本地控制桥」。
         </p>
 
         {error && <div className="settings-error" style={{ marginBottom: 12 }}>{error}</div>}
         {status?.lastWarning && (
           <div className="remote-warning-banner" style={{ marginBottom: 12 }}>⚠ {status.lastWarning}</div>
-        )}
-        {status?.mcpError && (
-          <div className="remote-warning-banner" style={{ marginBottom: 12 }}>⚠ 本机 MCP 服务未能启动：{status.mcpError}</div>
         )}
 
         <div className="remote-status-bar">
@@ -182,7 +135,6 @@ export const SettingsRemote: React.FC = () => {
             {status?.running && status.listeningAddresses.length > 0 && (
               <span className="settings-hint" style={{ marginLeft: 10 }}>
                 监听：{status.listeningAddresses.join(' , ')}
-                {status.mcpUrl ? ` · MCP：${status.mcpUrl}` : ''}
                 {` · 在线设备 ${status.onlineCount} 台`}
               </span>
             )}
@@ -201,7 +153,7 @@ export const SettingsRemote: React.FC = () => {
               className="btn btn-danger"
               disabled={busy}
               onClick={() => setConfirmAction('kill')}
-              title="立即停服、踢掉全部已连接设备并清空全部已配对凭据"
+              title="立即停服、踢掉全部已连接远程设备并清空远程设备凭据（不影响本地控制桥）"
             >
               Kill Switch（全部吊销并停服）
             </button>
@@ -217,7 +169,6 @@ export const SettingsRemote: React.FC = () => {
             <div className="remote-field-control">
               <div className="segmented">
                 {([
-                  { value: 'localhost-only', label: '关闭（仅本机）' },
                   { value: 'tailscale-only', label: '仅 Tailscale（最安全）' },
                   { value: 'lan-and-tailscale', label: '局域网 + Tailscale' },
                 ] as Array<{ value: RemoteBindMode; label: string }>).map((opt) => (
@@ -233,32 +184,28 @@ export const SettingsRemote: React.FC = () => {
                 ))}
               </div>
               <p className="remote-field-hint">
-                {cfg?.bindMode === 'localhost-only'
-                  ? '已关闭远程网卡暴露，当前仅监听 127.0.0.1，供本机插件 / MCP / 外部智能体通过配对码安全调用。'
-                  : '服务将同时监听 127.0.0.1（本机插件）与所选远程网卡（手机/远程设备），互不冲突。'}
+                仅监听下方选定的具体 IPv4 网卡地址，不绑定 0.0.0.0 或本机 127.0.0.1。
               </p>
             </div>
           </div>
 
-          {cfg?.bindMode !== 'localhost-only' && (
-            <div className="remote-field">
-              <label className="remote-field-label">Tailscale 地址</label>
-              <div className="remote-field-control">
-                <select
-                  className="settings-select"
-                  value={cfg?.selectedTailscaleIp ?? tsCandidates[0]?.ip ?? ''}
-                  onChange={(e) => void savePatch({ selectedTailscaleIp: e.target.value || undefined })}
-                >
-                  {tsCandidates.length === 0 && <option value="">未检测到 Tailscale 接口（100.64/10）</option>}
-                  {tsCandidates.map((c) => (
-                    <option key={c.ip} value={c.ip}>
-                      {c.ip}（{c.name}{c.verified ? ' · 已核实' : ''}）
-                    </option>
-                  ))}
-                </select>
-              </div>
+          <div className="remote-field">
+            <label className="remote-field-label">Tailscale 地址</label>
+            <div className="remote-field-control">
+              <select
+                className="settings-select"
+                value={cfg?.selectedTailscaleIp ?? tsCandidates[0]?.ip ?? ''}
+                onChange={(e) => void savePatch({ selectedTailscaleIp: e.target.value || undefined })}
+              >
+                {tsCandidates.length === 0 && <option value="">未检测到 Tailscale 接口（100.64/10）</option>}
+                {tsCandidates.map((c) => (
+                  <option key={c.ip} value={c.ip}>
+                    {c.ip}（{c.name}{c.verified ? ' · 已核实' : ''}）
+                  </option>
+                ))}
+              </select>
             </div>
-          )}
+          </div>
 
           {cfg?.bindMode === 'lan-and-tailscale' && (
             <div className="remote-field">
@@ -339,7 +286,7 @@ export const SettingsRemote: React.FC = () => {
       </section>
 
       <section className="settings-section">
-        <h3 className="settings-section-title">配对新设备 / Agent MCP 令牌 & 已授权列表</h3>
+        <h3 className="settings-section-title">配对新设备 & 已配对远程设备</h3>
         <div className="remote-field-row" style={{ marginBottom: 12 }}>
           <button
             type="button"
@@ -349,103 +296,12 @@ export const SettingsRemote: React.FC = () => {
           >
             生成配对二维码（60 秒有效）
           </button>
-          <button
-            type="button"
-            className="btn"
-            disabled={busy || !status?.running || !status?.mcpUrl}
-            onClick={() => {
-              setCreatedPluginToken(null);
-              setPluginCreatorOpen((v) => !v);
-            }}
-            title={status?.mcpUrl
-              ? '为本机 Antigravity / Claude Code / Cursor 等外部智能体生成标准 HTTP MCP 访问令牌'
-              : '请先确保本机 MCP 服务已就绪'}
-          >
-            生成 Agent / MCP 令牌
-          </button>
-          {status?.endpoints?.[0] && status.endpoints[0].kind !== 'localhost' && (
+          {status?.endpoints?.[0] && (
             <span className="settings-hint">
               手机浏览器配对页：<code>{status.endpoints[0].origin}/pair</code>
             </span>
           )}
-          {status?.mcpUrl && (
-            <span className="settings-hint">
-              本机 MCP 端点：<code>{status.mcpUrl}</code>
-            </span>
-          )}
         </div>
-
-        {pluginCreatorOpen && (
-          <div className="remote-pairing-box" style={{ marginBottom: 12 }}>
-            <div className="remote-pairing-meta">
-              <div><strong>签发外部智能体 / MCP 访问令牌</strong></div>
-              <div className="remote-field-hint">
-                ⚠️ 权限说明：该令牌拥有通过 OMP 在本机任意已存在目录执行任务的完整权限（默认 <code>yolo</code> 全自动批准），请仅签发给可信的本机智能体。令牌 90 天滑动有效，仅在创建时展示一次明文，磁盘仅保存 SHA-256 哈希，可在下方列表随时单独吊销。
-              </div>
-              <div className="remote-field-row">
-                <input
-                  className="form-input"
-                  style={{ width: 220 }}
-                  placeholder="令牌备注（如 Antigravity / Cursor）"
-                  value={pluginNameDraft}
-                  onChange={(e) => setPluginNameDraft(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  disabled={busy}
-                  onClick={() => void handleCreatePluginToken()}
-                >
-                  确认生成
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={busy}
-                  onClick={() => setPluginCreatorOpen(false)}
-                >
-                  取消
-                </button>
-              </div>
-            </div>
-          </div>
-        )}
-
-        {createdPluginToken && (
-          <div className="remote-pairing-box" style={{ marginBottom: 12 }}>
-            <div className="remote-pairing-meta">
-              <div className="remote-field-row" style={{ justifyContent: 'space-between' }}>
-                <strong>已签发「{createdPluginToken.device.name}」访问令牌（仅展示这一次）</strong>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => setCreatedPluginToken(null)}
-                >
-                  关闭
-                </button>
-              </div>
-              <div className="remote-pair-code">
-                <code>{createdPluginToken.deviceToken}</code>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void copyWithFeedback(createdPluginToken.deviceToken, '访问令牌')}
-                >
-                  复制令牌
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-sm btn-primary"
-                  onClick={() => void copyWithFeedback(mcpSnippet, ' MCP 配置 JSON')}
-                >
-                  复制 MCP 配置
-                </button>
-                {copiedHint && <span className="remote-field-hint">{copiedHint}</span>}
-              </div>
-              <pre className="remote-mcp-code">{mcpSnippet}</pre>
-            </div>
-          </div>
-        )}
 
         {pairing && (
           <div className="remote-pairing-box">
@@ -590,8 +446,8 @@ export const SettingsRemote: React.FC = () => {
             </div>
             <div className="modal-message">
               {confirmAction === 'kill'
-                ? '此操作将立即停止远程服务、强断全部在途连接与 WebSocket，并吊销所有已配对设备。本机已运行的 OMP 会话任务将继续保留。'
-                : '重新生成密钥会改变证书 SPKI 指纹，将立即断开并吊销所有已配对设备，所有手机均需重新扫码配对。'}
+                ? '此操作将立即停止远程服务、强断全部在途连接与 WebSocket，并吊销所有已配对远程设备。本地控制桥与本机已运行的 OMP 会话任务不受影响。'
+                : '重新生成密钥会改变证书 SPKI 指纹，将立即断开并吊销所有已配对远程设备（不影响本地控制桥），所有手机均需重新扫码配对。'}
             </div>
             <div className="modal-actions">
               <button type="button" className="btn" onClick={() => setConfirmAction(null)}>取消</button>

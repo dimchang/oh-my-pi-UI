@@ -284,6 +284,23 @@ describe('过程说明判定', () => {
     expect(text).toHaveLength(1);
     expect(text[0]?.narration).toBeUndefined();
   });
+
+  it('thinking + text + tool 合并保持真实时间线顺序（thinking → text → tool）', () => {
+    ev({ type: 'message_start', message: { role: 'assistant', content: [] } });
+    ev({ type: 'tool_execution_start', toolCallId: 'tc1', toolName: 'read', args: { path: 'a.ts' } });
+    ev({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '先分析' },
+          { type: 'text', text: '以下是我的计划' },
+          { type: 'toolCall', id: 'tc1', name: 'read' },
+        ],
+      },
+    });
+    expect(lastParts().map((p) => p.kind)).toEqual(['thinking', 'text', 'tool']);
+  });
 });
 
 // 输入框状态胶囊 / 状态栏共用的三色判定（conn-pill: 红=未连接、绿=就绪、黄=运行中）。
