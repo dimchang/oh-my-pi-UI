@@ -194,7 +194,7 @@ const SystemConfigTab: React.FC = () => {
       <section className="settings-section">
         <h3 className="settings-section-title">输入行为</h3>
         <p className="settings-section-desc">
-          控制输入框 <kbd>Enter</kbd> 默认行为；<kbd>Shift</kbd>+<kbd>Enter</kbd> 自动取反。
+          控制输入框 <kbd>Enter</kbd> 默认行为；<kbd>Ctrl</kbd>+<kbd>Enter</kbd> 自动取反，<kbd>Shift</kbd>+<kbd>Enter</kbd> 换行。
         </p>
         <div className="settings-toggle-row" role="tablist" aria-label="输入行为">
           <button
@@ -218,8 +218,8 @@ const SystemConfigTab: React.FC = () => {
         </div>
         <p className="settings-hint" style={{ marginTop: 10 }}>
           {inputBehavior === 'guide'
-            ? '当前：Enter 引导（mid-run）。omp 在当前 tool 完成后立即按新方向继续，跳过剩余 tool 队列。'
-            : '当前：Enter 排队。把消息追加到当前会话末尾，等当前 agent turn 跑完再处理，不打断当前 tool/t。'}
+            ? '当前：Enter 引导（mid-run），Ctrl+Enter 排队，Shift+Enter 换行。omp 在当前 tool 完成后立即按新方向继续，跳过剩余 tool 队列。'
+            : '当前：Enter 排队，Ctrl+Enter 引导（mid-run），Shift+Enter 换行。把消息追加到当前会话末尾，等当前 agent turn 跑完再处理，不打断当前 tool/t。'}
         </p>
       </section>
 

@@ -424,7 +424,7 @@ export interface WorkspacesFile {
   /** 输入框 Enter 默认行为（v0.3.6 简化）：
    *   - 'guide'（默认）Enter = 引导（steer mid-run）：当前 tool 完成后立即按新方向继续，跳过剩余 tool 队列
    *   - 'queue'           Enter = 排队（follow_up）：等当前 agent turn 跑完再处理，不打断当前 tool/t
-   *  Shift+Enter 自动取反。undefined 走 'guide' 兜底。
+   *  Ctrl+Enter 自动取反，Shift+Enter 换行。undefined 走 'guide' 兜底。
    *  历史遗留：v0.3.5 之前是 \`steerDefault: 'restart' | 'steer'\`（含 abort+prompt 真中断），
    *  v0.3.6 移除\"立即中断\"入口并重命名为本字段，老字段被忽略。 */
   inputBehavior?: 'queue' | 'guide';

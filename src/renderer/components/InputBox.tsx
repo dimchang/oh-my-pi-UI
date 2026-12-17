@@ -72,6 +72,30 @@ const ConnStatusPill: React.FC = () => {
 /** 空附件数组常量：store 无草稿时返回同一引用，避免每次 selector 求值产生新数组导致重渲染风暴。 */
 const EMPTY_ATTACHMENTS: Attachment[] = [];
 
+export type InputEnterAction = 'newline' | 'send' | 'guide' | 'queue' | 'ignore';
+
+/**
+ * 解析输入框 Enter 快捷键动作：
+ * - Shift+Enter：统一返回 'newline'（不拦截，交由原生 <textarea> 换行）
+ * - Ctrl+Enter（含 macOS Cmd+Enter）：生成中对 inputBehavior 取反（guide ↔ queue），空闲时退化为 'send'
+ * - Enter（无修饰键）：生成中走 inputBehavior，空闲时走 'send'
+ */
+export function resolveInputEnterAction(
+  e: { shiftKey: boolean; ctrlKey: boolean; metaKey: boolean; altKey?: boolean },
+  isStreaming: boolean,
+  inputBehavior: 'guide' | 'queue',
+): InputEnterAction {
+  if (e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) return 'newline';
+  if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey) {
+    if (!isStreaming) return 'send';
+    return inputBehavior === 'guide' ? 'queue' : 'guide';
+  }
+  if (!e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+    return isStreaming ? inputBehavior : 'send';
+  }
+  return 'ignore';
+}
+
 export const InputBox: React.FC<{
   onSend: (text: string, attachments?: Attachment[]) => void;
   onGuide: (text: string, attachments?: Attachment[]) => void;
@@ -116,7 +140,7 @@ export const InputBox: React.FC<{
   const draftInput = useApp((s) => s.draftInput);
   const setDraftInput = useApp((s) => s.setDraftInput);
   // Enter 默认行为：'guide'（默认，mid-run 介入）/ 'queue'（等当前轮跑完）
-  // Shift+Enter 自动取反
+  // Ctrl+Enter 自动取反；Shift+Enter 输入框内换行
   const inputBehavior = useApp((s) => s.inputBehavior ?? 'guide');
   const cwd = useApp((s) => s.currentWorkspace()?.cwd ?? '');
   const taRef = useRef<HTMLTextAreaElement>(null);
@@ -286,7 +310,7 @@ export const InputBox: React.FC<{
    *   - draft 为空：按了也无效
    *   - 生成空闲：onSend（普通 prompt）
    *   - 生成中：按 `inputBehavior` 决定 onGuide（mid-run 介入）或 onQueue（等当前轮跑完）
-   *   切 Shift+Enter 走相反模式
+   *   Ctrl+Enter 走相反模式；Shift+Enter 换行
    */
   const submit = (modeOverride?: 'send' | 'guide' | 'queue') => {
     const text = draft.trim();
@@ -323,7 +347,7 @@ export const InputBox: React.FC<{
     if (slashMatch && slashMatch.list.length > 0) {
       if (e.key === 'ArrowDown') { e.preventDefault(); setSelIdx((i) => (i + 1) % slashMatch.list.length); return; }
       if (e.key === 'ArrowUp') { e.preventDefault(); setSelIdx((i) => (i - 1 + slashMatch.list.length) % slashMatch.list.length); return; }
-      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey)) {
+      if (e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey)) {
         e.preventDefault();
         const c = slashMatch.list[selIdx];
         if (c) {
@@ -340,17 +364,16 @@ export const InputBox: React.FC<{
         return;
       }
     }
-    if (e.key === 'Enter' && !e.shiftKey) {
-      e.preventDefault();
-      // Enter = 默认行为（inputBehavior）；生成空闲时退化 onSend
-      submit();
-    } else if (e.key === 'Enter' && e.shiftKey) {
-      e.preventDefault();
-      // Shift+Enter = 取反：inputBehavior='guide' → queue，'queue' → guide；空闲时退化 onSend
-      const flipped = inputBehavior === 'guide' ? 'queue' : 'guide';
-      if (!isStreaming) submit('send');
-      else submit(flipped);
-    } else if (e.key === 'Escape' && isStreaming) {
+    if (e.key === 'Enter') {
+      const action = resolveInputEnterAction(e, isStreaming, inputBehavior);
+      if (action === 'send' || action === 'guide' || action === 'queue') {
+        e.preventDefault();
+        submit(action);
+      }
+      // Shift+Enter 返回 'newline'：不拦截，由原生 <textarea> 换行并触发 autoGrow
+      return;
+    }
+    if (e.key === 'Escape' && isStreaming) {
       onAbort();
     }
   };
@@ -369,9 +392,9 @@ export const InputBox: React.FC<{
           : '给 MyPi 发消息，或输入 / 命令…')
       : isStreaming
         ? (inputBehavior === 'guide'
-            ? '正在生成…Enter 引导（mid-run：当前 tool 完成后立即按新方向继续），Shift+Enter 排队'
-            : '正在生成…Enter 排队（等当前轮跑完再处理），Shift+Enter 引导')
-        : '给 MyPi 派个任务…（/ 打开命令，Esc 中止）';
+            ? '正在生成…Enter 引导（mid-run：当前 tool 完成后立即按新方向继续），Ctrl+Enter 排队，Shift+Enter 换行'
+            : '正在生成…Enter 排队（等当前轮跑完再处理），Ctrl+Enter 引导，Shift+Enter 换行')
+        : '给 MyPi 派个任务…（Shift+Enter 换行，/ 打开命令，Esc 中止）';
 
   const queuedSteering = queued?.steering ?? [];
   const queuedFollowUp = queued?.followUp ?? [];
@@ -548,7 +571,7 @@ export const InputBox: React.FC<{
                     className="guide-btn-round"
                     onClick={() => submit('guide')}
                     disabled={!ready}
-                    title="Enter 引导（mid-run）：当前 tool 完成后立即按新方向继续（omp 会跳过剩余 tool 队列）。Shift+Enter = 排队。"
+                    title="Enter 引导（mid-run）：当前 tool 完成后立即按新方向继续（omp 会跳过剩余 tool 队列）。Ctrl+Enter = 排队，Shift+Enter = 换行。"
                   >
                     <Icon name="guide" size={14} />
                   </button>
@@ -557,7 +580,7 @@ export const InputBox: React.FC<{
                     className="queue-btn-round"
                     onClick={() => submit('queue')}
                     disabled={!ready}
-                    title="Enter 排队：等当前 agent turn 跑完再处理，不打断当前 tool/t。Shift+Enter = 引导。"
+                    title="Enter 排队：等当前 agent turn 跑完再处理，不打断当前 tool/t。Ctrl+Enter = 引导，Shift+Enter = 换行。"
                   >
                     <Icon name="queue" size={14} />
                   </button>
@@ -567,7 +590,7 @@ export const InputBox: React.FC<{
                   className="send-btn-round"
                   onClick={() => submit('send')}
                   disabled={!ready}
-                  title="发送"
+                  title="发送（Enter 发送，Shift+Enter 换行）"
                 >
                   <Icon name="send" size={16} />
                 </button>

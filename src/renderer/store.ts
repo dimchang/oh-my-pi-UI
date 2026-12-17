@@ -378,7 +378,7 @@ interface AppState {
    *  - 'guide'（默认）= 引导（steer）：生成中途按 Enter → mid-run 介入，当前 tool 完成后立即按新方向继续
    *    （OMP 源码注释：\`Delivered after current tool execution, skips remaining tools.\`）。
    *  - 'queue'         = 排队（follow_up）：等当前 agent turn 跑完再处理，不打断当前 tool/t。
-   *  Shift+Enter 自动取反。 */
+   *  Ctrl+Enter 自动取反，Shift+Enter 换行。 */
   inputBehavior: 'queue' | 'guide';
   setInputBehavior(v: 'queue' | 'guide'): void;
   /** omp 19.0.0+：是否注入 PI_INTENT_TRACING=1 开启工具调用意图追踪（默认关闭以省 token） */
