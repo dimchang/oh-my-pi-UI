@@ -1181,7 +1181,7 @@ describe('OMP 19.1.1 适配事件与工具函数', () => {
     expect(useApp.getState().compactionInfo).toBe('');
   });
 
-  it('queue_update 同步原生 steering / followUp 排队列表', () => {
+  it('queue_update 同步原生 steering / followUp 排队列表，并透传 liveSteered', () => {
     ev({
       type: 'queue_update',
       queuedMessages: { steering: ['先看测试'], followUp: ['再更新文档', '最后提交'] },
@@ -1190,9 +1190,50 @@ describe('OMP 19.1.1 适配事件与工具函数', () => {
       steering: ['先看测试'],
       followUp: ['再更新文档', '最后提交'],
     });
+    ev({
+      type: 'queue_update',
+      queuedMessages: { steering: ['已送出引导', '待发送引导'], followUp: [], liveSteered: 1 },
+    });
+    expect(useApp.getState().queuedMessagesMap[SP]).toEqual({
+      steering: ['已送出引导', '待发送引导'],
+      followUp: [],
+      liveSteered: 1,
+    });
   });
 
-  it('btw_delta / btw_record 驱动 /btw 旁路回答流', () => {
+  it('P2-3：delta 模式 thinking_end 与 message_end 均保留 ThinkingContent.duration', () => {
+    ev({ type: 'message_start', message: { role: 'assistant', content: [] } });
+    ev({
+      type: 'message_update',
+      message: { role: 'assistant' },
+      assistantMessageEvent: { type: 'thinking_delta', delta: '分析中…' },
+    });
+    ev({
+      type: 'message_update',
+      message: { role: 'assistant' },
+      assistantMessageEvent: { type: 'thinking_end', contentIndex: 0, content: '分析中…', block: { type: 'thinking', duration: 2450 } },
+    });
+    const afterDelta = useApp.getState().messages.at(-1);
+    expect(afterDelta?.parts).toEqual([{ kind: 'thinking', text: '分析中…', duration: 2450 }]);
+
+    ev({
+      type: 'message_end',
+      message: {
+        role: 'assistant',
+        content: [
+          { type: 'thinking', thinking: '分析中…', duration: 2450 },
+          { type: 'text', text: '结论' },
+        ],
+      },
+    });
+    const afterEnd = useApp.getState().messages.at(-1);
+    expect(afterEnd?.parts).toEqual([
+      { kind: 'thinking', text: '分析中…', duration: 2450 },
+      { kind: 'text', text: '结论', narration: undefined },
+    ]);
+  });
+
+  it('btw_delta / btw_record 驱动 /btw 旁路回答流（兼容旧 topicId 与 19.x recordId / record.id / status / followUps）', () => {
     ev({ type: 'btw_delta', delta: '答案是 ', topicId: 't1' });
     ev({ type: 'btw_delta', delta: '42', topicId: 't1' });
     expect(useApp.getState().btwPanel).toMatchObject({
@@ -1207,6 +1248,35 @@ describe('OMP 19.1.1 适配事件与工具函数', () => {
       streaming: false,
       question: '生命的意义',
       answer: '答案是 42',
+    });
+    // omp 19.x 真实 wire 形状：recordId + record.id + status + followUps
+    ev({
+      type: 'btw_record',
+      record: { id: 'rec-9', question: '第一问', answer: '', status: 'running' },
+    });
+    expect(useApp.getState().btwPanel).toMatchObject({
+      open: true,
+      streaming: true,
+      topicId: 'rec-9',
+      question: '第一问',
+    });
+    ev({ type: 'btw_delta', recordId: 'rec-9', delta: '流式回复' });
+    ev({
+      type: 'btw_record',
+      record: {
+        id: 'rec-9',
+        question: '第一问',
+        answer: '第一答',
+        status: 'done',
+        followUps: [{ question: '追问', answer: '追答' }],
+      },
+    });
+    expect(useApp.getState().btwPanel).toMatchObject({
+      open: true,
+      streaming: false,
+      topicId: 'rec-9',
+      question: '追问',
+      answer: '追答',
     });
   });
 

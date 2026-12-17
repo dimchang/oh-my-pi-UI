@@ -380,18 +380,32 @@ const FoldBlockView = React.memo(
     const [open, setOpen] = useState(false);
     const summary = formatTurnSummary(stats);
     const liveHint = streaming ? liveFoldStatus(parts) : '';
+    let thinkingDurationMs = 0;
+    for (const p of parts) {
+      if (p.kind === 'thinking' && typeof p.duration === 'number' && p.duration > 0) {
+        thinkingDurationMs += p.duration;
+      }
+    }
+    const thinkingDurationHint =
+      !streaming && thinkingDurationMs > 0
+        ? ` · 已思考 ${thinkingDurationMs >= 1000 ? `${(thinkingDurationMs / 1000).toFixed(1)}s` : `${Math.round(thinkingDurationMs)}ms`}`
+        : '';
     return (
       <details
         className="thinking narration"
         onToggle={(e) => setOpen(e.currentTarget.open)}
       >
-        <summary>{streaming ? '⏳ ' : ''}{summary}{liveHint ? ` · ${liveHint}` : ''}</summary>
+        <summary>{streaming ? '⏳ ' : ''}{summary}{thinkingDurationHint}{liveHint ? ` · ${liveHint}` : ''}</summary>
         {open && (
           <div className="thinking-body markdown">
             {parts.map((p, i) => {
               if (p.kind === 'thinking') return <div key={`think-${i}`} style={{ whiteSpace: 'pre-wrap' }}>{p.text}</div>;
               if (p.kind === 'tool') return <ToolCard key={`tool-${p.toolCallId}`} tool={p} />;
-              return null;
+              return (
+                <ReactMarkdown key={`nar-${i}`} remarkPlugins={REMARK_PLUGINS} components={MARKDOWN_COMPONENTS}>
+                  {(p as TextPart).text}
+                </ReactMarkdown>
+              );
             })}
           </div>
         )}
@@ -427,7 +441,11 @@ const TextBlockView = React.memo(
 const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMessage[] }) {
   const first = msgs[0]!;
   const streaming = msgs.some((m) => m.streaming);
-  const blocks = useMemo(() => buildTurnBlocks(msgs), [msgs]);
+  const showIntermediateText = useApp((s) => s.showIntermediateText);
+  const blocks = useMemo(
+    () => buildTurnBlocks(msgs, { showIntermediateText }),
+    [msgs, showIntermediateText],
+  );
   const error = msgs.find((m) => m.error)?.error;
 
   // 本轮 write/edit 已产出的可预览文件（排除运行中/失败工具）：实时把预览入口提到折叠条外

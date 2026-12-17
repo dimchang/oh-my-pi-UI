@@ -30,13 +30,15 @@ export const PermissionModal: React.FC<{ req: UiRequest }> = ({ req }) => {
    *  （omp 实际发的是 string[]，但 type schema 早期写成对象数组，兼容两种） */
   const normOptions = useMemo(
     () =>
-      (req.options ?? []).map((o) => {
+      (req.options ?? []).map((o, idx) => {
+        const rawDetail = req.optionDetails?.[idx];
+        const detail = typeof rawDetail === 'string' ? rawDetail : rawDetail?.description;
         if (typeof o === 'string') {
-          return { value: o, label: o, description: undefined };
+          return { value: o, label: o, description: detail };
         }
-        return { value: o.value, label: o.label ?? o.value, description: o.description };
+        return { value: o.value, label: o.label ?? o.value, description: o.description ?? detail };
       }),
-    [req.options],
+    [req.options, req.optionDetails],
   );
 
   // omp 18.20.0+：select 携带 initialIndex，优先按其初始化选中项
@@ -173,6 +175,85 @@ export const PermissionModal: React.FC<{ req: UiRequest }> = ({ req }) => {
                 ))}
               </tbody>
             </table>
+          </div>
+        );
+      case 'control-table':
+        return (
+          <div key={key} className="ask-form-table-wrap">
+            <table className="ask-form-table ask-form-control-table">
+              {node.headers.length > 0 && (
+                <thead>
+                  <tr>{node.headers.map((h, i) => <th key={i}>{h}</th>)}</tr>
+                </thead>
+              )}
+              <tbody>
+                {node.rows.map((row, ri) => (
+                  <tr key={ri}>
+                    {row.map((cell, ci) => (
+                      <td key={ci}>
+                        {cell.map((ch, chi) => renderFormNode(ch, `${key}-r${ri}-c${ci}-${chi}`))}
+                      </td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        );
+      case 'booldeck':
+        return (
+          <div key={key} className="ask-form-booldeck">
+            {node.cards.map((card, ci) => {
+              const cur = card.name ? formValues[card.name] : undefined;
+              const setChoice = (val: boolean | undefined) => {
+                if (!card.name) return;
+                setFormValues((prev) => {
+                  const next = { ...prev };
+                  if (val === undefined) {
+                    delete next[card.name];
+                  } else {
+                    next[card.name] = val;
+                  }
+                  return next;
+                });
+              };
+              return (
+                <div key={`${key}-card-${ci}`} className="ask-form-boolcard">
+                  <div className="ask-form-boolcard-body">
+                    {card.children.map((ch, chi) => renderFormNode(ch, `${key}-card-${ci}-${chi}`))}
+                  </div>
+                  {card.name && (
+                    <div className="ask-form-boolcard-actions">
+                      <button
+                        type="button"
+                        className={`btn${cur === true ? ' btn-primary' : ''}`}
+                        disabled={busy}
+                        onClick={() => setChoice(cur === true ? undefined : true)}
+                      >
+                        {card.yesLabel}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn${cur === false ? ' btn-danger' : ''}`}
+                        disabled={busy}
+                        onClick={() => setChoice(cur === false ? undefined : false)}
+                      >
+                        {card.noLabel}
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-ghost${cur === undefined ? ' active' : ''}`}
+                        disabled={busy}
+                        onClick={() => setChoice(undefined)}
+                        title="跳过该卡片（提交时省略此字段）"
+                      >
+                        跳过
+                      </button>
+                    </div>
+                  )}
+                </div>
+              );
+            })}
           </div>
         );
       case 'image':
@@ -314,6 +395,9 @@ export const PermissionModal: React.FC<{ req: UiRequest }> = ({ req }) => {
       case 'select':
         return (
           <>
+            {req.approval && (
+              <div className="modal-approval-banner">审阅确认：请确认或选择下一步执行方式</div>
+            )}
             <div className="modal-message">{req.message ?? req.prompt ?? ''}</div>
             {normOptions.length === 0 ? (
               <div className="modal-message">（无可选项）</div>
@@ -327,20 +411,26 @@ export const PermissionModal: React.FC<{ req: UiRequest }> = ({ req }) => {
                       checked={selected === opt.value}
                       onChange={() => setSelected(opt.value)}
                     />
-                    <span>
-                      {checkedSet.has(idx) ? `${req.selectionMarker ?? '✓'} ` : ''}
-                      {opt.label}
+                    <span className="modal-radio-content">
+                      <span>
+                        {checkedSet.has(idx) ? `${req.selectionMarker ?? '✓'} ` : ''}
+                        {opt.label}
+                      </span>
+                      {opt.description && (
+                        <span className="modal-radio-desc">{opt.description}</span>
+                      )}
                     </span>
-                    {opt.description && (
-                      <span style={{ color: 'var(--text-faint)', fontSize: 12 }}>{opt.description}</span>
-                    )}
                   </label>
                 ))}
               </div>
             )}
             <div className="modal-actions">
-              <button className="btn" onClick={() => respond({ cancelled: true })} disabled={busy}>取消</button>
-              <button className="btn btn-primary" onClick={() => respond({ value: selected })} disabled={busy}>确定</button>
+              <button className="btn" onClick={() => respond({ cancelled: true })} disabled={busy}>
+                {req.approval ? '拒绝 / 取消' : '取消'}
+              </button>
+              <button className="btn btn-primary" onClick={() => respond({ value: selected })} disabled={busy}>
+                {req.approval ? '确认' : '确定'}
+              </button>
             </div>
           </>
         );
@@ -400,7 +490,7 @@ export const PermissionModal: React.FC<{ req: UiRequest }> = ({ req }) => {
           void respond({ data });
         };
         return (
-          <form onSubmit={onSubmitForm} className="ask-form">
+          <form onSubmit={onSubmitForm} className="ask-form" noValidate>
             {remainingSec !== null && (
               <div className="ask-form-timeout">
                 超时倒计时：{remainingSec}s（超时后 omp 将自动提交当前默认值）

@@ -276,7 +276,7 @@ export const MCP_TOOLS = [
           type: 'string',
           description: '可选：覆盖模型（格式 provider/modelId）；省略或找不到指定模型时自动回退为当前 Agent 配置的默认模型',
         },
-        restore: { type: 'boolean', description: '可选：是否使用 --restore 续跑中断回合' },
+        restore: { type: 'boolean', description: '可选：是否使用 -r + RPC resume 续跑中断回合（不自动续跑子代理）' },
       },
       additionalProperties: false,
     },

@@ -50,17 +50,22 @@ export const rpc = {
   followUp: (sp: string, message: string, images?: RpcImage[]) =>
     send(sp, images && images.length ? { type: 'follow_up', message, images } : { type: 'follow_up', message }),
   abort: (sp: string) => send(sp, { type: 'abort' }),
+  /** D1/N2：非交互模式下续跑中断回合（需先以 -r 拉起会话进程；注意 response 立即返回，失败走迟到 error 帧） */
+  resume: (sp: string) => send(sp, { type: 'resume' }),
   /** omp 18.6.3+：中止当前回合，并把排队中的 steer / follow-up 退回给客户端输入框（含附件） */
   abortAndRestoreQueue: (sp: string) =>
     send<{ steering?: Array<string | { text?: string; message?: string }>; followUp?: Array<string | { text?: string; message?: string }> }>(
       sp,
       { type: 'abort_and_restore_queue' },
     ),
-  /** omp 18.4.4+：撤销单条排队中的 steer / follow-up 消息 */
+  /** M1/N11：撤销单条排队中的 steer / followUp 消息（上游按 message 精确匹配，queue 仅接受 steering | followUp） */
   removeQueuedMessage: (
     sp: string,
-    params: { queue?: 'steering' | 'followUp' | 'follow_up'; index?: number; text?: string },
+    params: { message: string; queue: 'steering' | 'followUp' },
   ) => send<{ removed?: boolean; text?: string; imagesDropped?: boolean }>(sp, { type: 'remove_queued_message', ...params }),
+  /** N10：将单条排队消息提升为立即引导发送 */
+  promoteQueuedMessage: (sp: string, message: string) =>
+    send<{ promoted?: boolean }>(sp, { type: 'promote_queued_message', message }),
   newSession: (sp: string) => send(sp, { type: 'new_session' }),
   setModel: (sp: string, provider: string, modelId: string) =>
     send(sp, { type: 'set_model', provider, modelId }),
@@ -69,12 +74,19 @@ export const rpc = {
   openSession: (sp: string, sessionPath: string, override?: { provider: string; modelId: string }) =>
     send(sp, { type: 'open_session', sessionPath, ...(override ?? {}) } as RpcCommand),
   setSessionName: (sp: string, name: string) => send(sp, { type: 'set_session_name', name }),
-  login: (sp: string, provider: string) => send(sp, { type: 'login', provider }),
-  /** omp 18.7.0+：查询可登出账号与执行登出 */
-  getLogoutAccounts: (sp: string) =>
-    send<{ accounts?: Array<{ provider: string; accountId?: string; label?: string }> }>(sp, { type: 'get_logout_accounts' }),
-  logout: (sp: string, provider: string, accountId?: string) =>
-    send(sp, { type: 'logout', provider, ...(accountId ? { accountId } : {}) }),
+  login: (sp: string, providerId: string) => send(sp, { type: 'login', providerId }),
+  /** omp 18.7.0+ / 19.3.0+：查询可登出账号与执行登出（对齐上游 providerId / credentialId 与 signOutError） */
+  getLogoutAccounts: (sp: string, providerId: string) =>
+    send<{ accounts?: Array<{ credentialId: number; label?: string; [k: string]: unknown }> }>(sp, {
+      type: 'get_logout_accounts',
+      providerId,
+    }),
+  logout: (sp: string, providerId: string, credentialId?: number) =>
+    send<{ remainingSource?: string; signOutError?: string }>(sp, {
+      type: 'logout',
+      providerId,
+      ...(credentialId !== undefined ? { credentialId } : {}),
+    }),
   setThinkingLevel: (sp: string, level: ThinkingLevel) => send(sp, { type: 'set_thinking_level', level }),
   cycleThinkingLevel: (sp: string) => send(sp, { type: 'cycle_thinking_level' }),
   getAvailableThinkingLevels: (sp: string) =>
@@ -91,7 +103,9 @@ export const rpc = {
   /** omp 18.14.1+：探测哪些 session 正被其它 omp 进程持有租约 */
   getSessionLease: (sp: string, sessionIds: string[]) =>
     send<{ held: string[]; unknown: string[] }>(sp, { type: 'get_session_lease', sessionIds }),
-  exportHtml: (sp: string, path?: string) => send(sp, { type: 'export_html', path } as RpcCommand),
+  /** M2：上游读 command.outputPath，非 path */
+  exportHtml: (sp: string, outputPath?: string) =>
+    send(sp, { type: 'export_html', ...(outputPath ? { outputPath } : {}) }),
   branch: (sp: string, entryId?: string) => send(sp, { type: 'branch', entryId } as RpcCommand),
   /** omp 18.4.11+ / 18.13.2+：会话树导航、Fork 与标签 */
   fork: (sp: string, entryId?: string) =>
@@ -102,17 +116,23 @@ export const rpc = {
     send(sp, { type: 'set_label', entryId, ...(label !== undefined ? { label } : {}) }),
   getEntries: (sp: string, since?: string) => send(sp, { type: 'get_entries', ...(since ? { since } : {}) } as RpcCommand),
   getTree: (sp: string) => send(sp, { type: 'get_tree' } as RpcCommand),
-  /** omp 18.6.3+：/btw 侧边问答流 */
-  btw: (sp: string, message: string, topicId?: string, images?: RpcImage[]) =>
-    send<{ topicId?: string }>(sp, {
+  /** B1/M3/N4：/btw 侧边问答流（上游参数为 question / recordId / inject，无 images；返回 data.record） */
+  btw: (sp: string, question: string, opts?: { recordId?: string; inject?: boolean }) =>
+    send<{ record?: { id?: string; question?: string; answer?: string; followUps?: Array<{ question?: string; answer?: string }> } }>(sp, {
       type: 'btw',
-      message,
-      ...(topicId ? { topicId } : {}),
-      ...(images && images.length ? { images } : {}),
+      question,
+      ...(opts?.recordId ? { recordId: opts.recordId } : {}),
+      ...(opts?.inject ? { inject: true } : {}),
     }),
-  btwCancel: (sp: string, topicId?: string) => send(sp, { type: 'btw_cancel', ...(topicId ? { topicId } : {}) }),
+  btwCancel: (sp: string, recordId?: string) =>
+    send<{ cancelled?: boolean }>(sp, { type: 'btw_cancel', ...(recordId ? { recordId } : {}) }),
   getBtwHistory: (sp: string) => send<{ records?: unknown[] }>(sp, { type: 'get_btw_history' }),
-  setTodos: (sp: string, todos: unknown) => send(sp, { type: 'set_todos', todos } as RpcCommand),
+  /** N8：本地 TodoPhase({ phase, items }) 映射为上游 TodoPhase({ name, tasks }) */
+  setTodos: (sp: string, phases: import('../shared/rpc-types').TodoPhase[]) =>
+    send(sp, {
+      type: 'set_todos',
+      phases: phases.map((p) => ({ name: p.phase, tasks: p.items ?? [] })),
+    }),
 
   /** 应答 UI 请求（路由到该 UI 请求来源的会话进程）。支持 omp 19.1.0+ form 表单提交 data。 */
   respondUI: (

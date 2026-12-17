@@ -303,6 +303,7 @@ export function parseWorkspacesFile(raw: string): WorkspacesFile {
           )
         : undefined,
     intentTracing: typeof parsed.intentTracing === 'boolean' ? parsed.intentTracing : undefined,
+    showIntermediateText: typeof parsed.showIntermediateText === 'boolean' ? parsed.showIntermediateText : undefined,
   };
 }
 

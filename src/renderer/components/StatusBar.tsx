@@ -32,7 +32,7 @@ export const StatusBar: React.FC = () => {
   // （onReady / agent_end / 切会话时都会刷新），本组件纯展示。
 
   const dot = tone === 'red' ? 'off' : tone === 'green' ? 'on' : 'busy';
-  const thinkingLabel = thinking === 'auto' ? '自动' : thinking;
+  const thinkingLabel = thinking === 'auto' ? '自动' : thinking === 'persistent' ? '持久' : thinking;
 
   const toggleFast = () => {
     if (!sessionPath) return;

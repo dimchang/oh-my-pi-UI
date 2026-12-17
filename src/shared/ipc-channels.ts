@@ -188,12 +188,14 @@ export interface SkillInfo {
   enabled: boolean;
   /** 技能目录（SKILL.md 所在目录；扫描到才给，用于详情/卸载） */
   path?: string;
-  /** 技能来源（agents / claude / codex / custom，可空） */
+  /** 技能来源（omp / agents / agent / managed / claude / codex / custom，可空） */
   source?: string;
   /** omp 18.17.0+：在 config.yml skills.manualSkills 中（仅可 /skill: 手动调用，不注入模型目录） */
   manual?: boolean;
-  /** omp 18.15.0+：所属第三方源（如 claude/codex）在 config.yml enabledProviders 中未开启 */
+  /** 所属来源在 config.yml（disabledProviders / skills.enableAgentsUser 等）中被禁用，或为 omp 19.3.0+ 不再加载的用户级旧目录 */
   providerDisabled?: boolean;
+  /** omp 19.3.0+：位于已停止自动加载的用户级旧目录（~/.claude/skills、~/.codex/skills），需迁移至 ~/.omp/agent/skills */
+  legacyUnloaded?: boolean;
 }
 
 /** 技能详情（点卡片后展示，对应 SKILL.md 内容） */
@@ -418,6 +420,9 @@ export interface WorkspacesFile {
   sessionNames?: Record<string, string>;
   /** omp 19.0.0+：是否向子进程注入 PI_INTENT_TRACING=1 以开启工具调用意图（默认 false，跟随上游省 token）。 */
   intentTracing?: boolean;
+  /** 是否在正文直接展示智能体调用工具前输出的中间对话（阶段计划/结论/旁白）。
+   *  true（默认）= 显示中间对话（仅折叠思考过程与工具调用）；false = 折叠中间对话（并入思考过程折叠条，仅留最终回复）。 */
+  showIntermediateText?: boolean;
 }
 
 /** WorkspacesGet 的返回：文件内容 + 主进程算出的「cwd 已失效」信号。
@@ -573,6 +578,8 @@ export interface OmpProviderConfig {
   /** 显示名 */
   name?: string;
   baseUrl?: string;
+  /** omp 19.4.2+：推理引擎或网关类型（vllm / sglang / ollama / openrouter 等，指定后自动匹配思考开关方言） */
+  type?: string;
   /** api 协议类型，如 openai-completions / anthropic-messages / google-decisions … */
   api?: string;
   /** 明文 API Key（omp 官方支持的存储方式，启动时读入内存；远程通道读回时恒脱敏不返回） */
@@ -592,13 +599,17 @@ export interface OmpProviderConfig {
   transport?: string;
   /** omp 18.2.x：provider 级兼容开关（GUI 只透传不解释） */
   compat?: Record<string, unknown>;
-  // issue 90: 未知字段收进显式 extra，替代宽松索引签名（写回时展开）
+  /** omp 19.4.5+：模型未声明时的默认图片数量预算（整数或 'off'） */
+  fallbackImageCountBudget?: number | 'off';
+  // issue 90: 未知字段收进显式 extra，替代宽松索引签名（实际读盘由 readModelsConfig doc.toJS() + {...prev} 透传保留）
   extra?: Record<string, unknown>;
 }
 
 /** models.yml 顶层结构 */
 export interface OmpModelsConfig {
   providers?: Record<string, OmpProviderConfig>;
+  /** omp 19.4.0+：自定义 provider 图标映射 */
+  providerIcons?: Record<string, string>;
   // issue 16: 移除宽松索引签名 [k: string]: unknown，改为显式键；
   // 顶层未知键不再被任意访问，类型检查能捕获拼写错误。
 }

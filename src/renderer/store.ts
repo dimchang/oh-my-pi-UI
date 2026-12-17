@@ -81,11 +81,12 @@ export interface SubagentJob {
 export interface TextPart {
   kind: 'text';
   text: string;
-  /** 元信息：该文本块与 toolCall 同处一条 assistant 消息（通常为中间计划/阶段结论/过渡说明）。
-   *  渲染层按时间线分段展示所有可见 text（不再折叠隐藏），此字段仅保留源结构元信息。 */
+  /** 过程说明标记：该文本块与 toolCall 同处一条 assistant 消息（通常为中间计划/阶段结论/过渡旁白）。
+   *  当系统设置「显示中间对话」关闭（showIntermediateText=false）时，此标记用于将其收进折叠块；
+   *  开启时全部可见 text 按时间线直接展示。 */
   narration?: boolean;
 }
-export interface ThinkingPart { kind: 'thinking'; text: string; }
+export interface ThinkingPart { kind: 'thinking'; text: string; /** omp 19.4.1+：思考块耗时（ms） */ duration?: number; }
 
 export type MessagePart = TextPart | ThinkingPart | ToolPart;
 
@@ -180,6 +181,9 @@ export interface UiRequest {
   selectionMarker?: string;
   checkedIndices?: number[];
   markableCount?: number;
+  /** omp 19.5.1+: select 审阅确认态（approval: true）及选项详情（上游为 { description?: string }[]） */
+  approval?: boolean;
+  optionDetails?: Array<string | { description?: string }>;
   /** omp 19.1.0+: ask 原生 HTML 表单源码与超时（ms） */
   html?: string;
   timeout?: number;
@@ -271,6 +275,8 @@ interface AppState {
   procStateMap: Record<string, ProcState>;
   model?: ModelInfo;
   thinkingLevel?: ThinkingLevel;
+  /** omp 19.x get_state.thinkingLevels：当前模型真实支持的思考选择器档位 */
+  availableThinkingLevels?: ThinkingLevel[];
   contextUsage?: ContextUsage;
   /** omp 18.2.1+ get_state：生成吞吐（tok/s），状态栏展示用 */
   tokensPerSecond?: number;
@@ -378,6 +384,9 @@ interface AppState {
   /** omp 19.0.0+：是否注入 PI_INTENT_TRACING=1 开启工具调用意图追踪（默认关闭以省 token） */
   intentTracing: boolean;
   setIntentTracing(v: boolean): void;
+  /** 是否在正文直接展示智能体调用工具前的中间对话（true=显示中间对话，false=折叠中间对话）。 */
+  showIntermediateText: boolean;
+  setShowIntermediateText(v: boolean): void;
   /** 外观（系统风格）配置。改了即持久化并实时应用。 */
   appearance?: AppearanceConfig;
   setAppearance(v: AppearanceConfig): void;
@@ -635,17 +644,19 @@ function contentToParts(msg: AgentMessage): MessagePart[] {
   const hasToolCall = content.some((c) => (c as { type?: string }).type === 'toolCall');
   const parts: MessagePart[] = [];
   for (const c of content) {
-    const cc = c as { type?: string; text?: string; thinking?: string };
+    const cc = c as { type?: string; text?: string; thinking?: string; duration?: unknown };
     const t = cc.type;
     if (t === 'text' || t === 'output_text') {
       if (cc.text) parts.push({ kind: 'text', text: cc.text, narration: hasToolCall || undefined });
     } else if (t === 'thinking') {
       if (cc.thinking) {
+        const dur = typeof cc.duration === 'number' && Number.isFinite(cc.duration) && cc.duration > 0 ? cc.duration : undefined;
         const last = parts[parts.length - 1];
         if (last && last.kind === 'thinking') {
           last.text += '\n' + cc.thinking;
+          if (dur !== undefined) last.duration = (last.duration ?? 0) + dur;
         } else {
-          parts.push({ kind: 'thinking', text: cc.thinking });
+          parts.push(dur !== undefined ? { kind: 'thinking', text: cc.thinking, duration: dur } : { kind: 'thinking', text: cc.thinking });
         }
       }
     }
@@ -678,7 +689,28 @@ function applyDeltaToParts(
   ev: unknown,
 ): MessagePart[] | null {
   if (!ev || typeof ev !== 'object') return null;
-  const e = ev as { type?: string; delta?: unknown };
+  const e = ev as { type?: string; delta?: unknown; block?: { duration?: unknown } };
+
+  // P2-3（omp 19.4.1+）：delta 模式下 thinking_end 无 delta 字段，携带 block.duration（ms）
+  if (e.type === 'thinking_end') {
+    const dur = e.block && typeof e.block.duration === 'number' && Number.isFinite(e.block.duration) && e.block.duration > 0
+      ? e.block.duration
+      : undefined;
+    if (dur === undefined) return null;
+    const thinking: ThinkingPart[] = [];
+    const tools: ToolPart[] = [];
+    const texts: TextPart[] = [];
+    for (const p of parts) {
+      if (p.kind === 'thinking') thinking.push(p);
+      else if (p.kind === 'tool') tools.push(p);
+      else texts.push(p);
+    }
+    if (thinking.length === 0) return null;
+    const last = thinking[thinking.length - 1]!;
+    thinking[thinking.length - 1] = { ...last, duration: dur };
+    return [...thinking, ...texts, ...tools];
+  }
+
   const delta = typeof e.delta === 'string' ? e.delta : '';
   if (!delta) return null;
 
@@ -1074,6 +1106,7 @@ export const useApp = create<AppState>((set, get) => ({
   appearance: undefined,
   inputBehavior: 'guide',
   intentTracing: false,
+  showIntermediateText: true,
   queuedMessagesMap: {},
   modelRestorePrompt: null,
   btwPanel: null,
@@ -1104,15 +1137,21 @@ export const useApp = create<AppState>((set, get) => ({
   setSettingsOpen: (v) => set({ settingsOpen: v }),
   setSettingsTab: (tab) => set({ settingsTab: tab }),
   setQueuedMessages: (sessionPath, q) =>
-    set((s) => ({
-      queuedMessagesMap: {
-        ...s.queuedMessagesMap,
-        [sessionPath]: {
-          steering: Array.isArray(q.steering) ? q.steering : [],
-          followUp: Array.isArray(q.followUp) ? q.followUp : [],
+    set((s) => {
+      const liveSteered = typeof q.liveSteered === 'number' && Number.isFinite(q.liveSteered) && q.liveSteered > 0
+        ? Math.floor(q.liveSteered)
+        : undefined;
+      return {
+        queuedMessagesMap: {
+          ...s.queuedMessagesMap,
+          [sessionPath]: {
+            steering: Array.isArray(q.steering) ? q.steering : [],
+            followUp: Array.isArray(q.followUp) ? q.followUp : [],
+            ...(liveSteered !== undefined ? { liveSteered } : {}),
+          },
         },
-      },
-    })),
+      };
+    }),
   setModelRestorePrompt: (p) => set({ modelRestorePrompt: p }),
   setBtwPanel: (p) => set({ btwPanel: p }),
 
@@ -1164,6 +1203,10 @@ export const useApp = create<AppState>((set, get) => ({
   },
   setIntentTracing: (v) => {
     set({ intentTracing: v });
+    get().persistWorkspaces();
+  },
+  setShowIntermediateText: (v) => {
+    set({ showIntermediateText: v });
     get().persistWorkspaces();
   },
   setHooks: (v) => {
@@ -1291,6 +1334,7 @@ export const useApp = create<AppState>((set, get) => ({
       // 不会再清它，不清就会串到新会话上常亮「压缩中」（在线会话由 refreshState 按 omp 真值回填）。
       isCompacting: false,
       compactionInfo: '',
+      availableThinkingLevels: undefined,
       fastModeEnabled: undefined,
       fastModeActive: undefined,
       slowModeSupported: undefined,
@@ -1402,6 +1446,7 @@ export const useApp = create<AppState>((set, get) => ({
       hooks: file.hooks,
       inputBehavior: file.inputBehavior ?? 'guide',
       intentTracing: Boolean(file.intentTracing),
+      showIntermediateText: file.showIntermediateText ?? true,
       sessionNames: file.sessionNames ?? {},
     });
     // 若发生过迁移（任何 id 改了格式）或 customCss 补上 id，立即写回磁盘
@@ -1734,6 +1779,7 @@ export const useApp = create<AppState>((set, get) => ({
         hooks: s.hooks,
         inputBehavior: s.inputBehavior,
         intentTracing: s.intentTracing,
+        showIntermediateText: s.showIntermediateText,
         sessionNames: s.sessionNames,
       };
       // 动态 import 避免循环依赖（rpc-client 也 import store）
@@ -1756,6 +1802,7 @@ export const useApp = create<AppState>((set, get) => ({
               hooks: lf.hooks,
               inputBehavior: lf.inputBehavior ?? 'guide',
               intentTracing: lf.intentTracing ?? false,
+              showIntermediateText: lf.showIntermediateText ?? true,
               sessionNames: lf.sessionNames ?? {},
               enabledModels: lf.enabledModels,
               workspacesVersion: ce.workspacesVersion,
@@ -2415,14 +2462,21 @@ export const useApp = create<AppState>((set, get) => ({
         return;
       }
       case 'queue_update': {
-        // omp 18.4+ / 18.10+：原生排队消息变更（steering / followUp）
-        const src = (asObj(frame.queuedMessages) ?? frame) as { steering?: unknown; followUp?: unknown };
+        // omp 18.4+ / 18.10+ / 19.x：原生排队消息变更（steering / followUp / liveSteered）
+        const src = (asObj(frame.queuedMessages) ?? frame) as { steering?: unknown; followUp?: unknown; liveSteered?: unknown };
         const steering = Array.isArray(src.steering) ? src.steering.filter((x): x is string => typeof x === 'string') : [];
         const followUp = Array.isArray(src.followUp) ? src.followUp.filter((x): x is string => typeof x === 'string') : [];
+        const liveSteered = typeof src.liveSteered === 'number' && Number.isFinite(src.liveSteered) && src.liveSteered > 0
+          ? Math.floor(src.liveSteered)
+          : undefined;
         set((st) => ({
           queuedMessagesMap: {
             ...st.queuedMessagesMap,
-            [rawTargetPath]: { steering, followUp },
+            [rawTargetPath]: {
+              steering,
+              followUp,
+              ...(liveSteered !== undefined ? { liveSteered } : {}),
+            },
           },
         }));
         return;
@@ -2430,7 +2484,7 @@ export const useApp = create<AppState>((set, get) => ({
       case 'btw_delta': {
         if (!isDisplay) return;
         const delta = typeof frame.delta === 'string' ? frame.delta : '';
-        const topicId = asStr(frame.topicId);
+        const topicId = asStr(frame.recordId) ?? asStr(frame.topicId);
         if (!delta) return;
         set((st) => {
           const prev = st.btwPanel && pathsEqual(st.btwPanel.sessionPath, rawTargetPath)
@@ -2450,21 +2504,26 @@ export const useApp = create<AppState>((set, get) => ({
       }
       case 'btw_record': {
         if (!isDisplay) return;
-        const answer = asStr(frame.answer) ?? asStr(asObj(frame.record)?.answer);
-        const question = asStr(frame.question) ?? asStr(asObj(frame.record)?.question);
-        const topicId = asStr(frame.topicId) ?? asStr(asObj(frame.record)?.topicId);
+        const rec = asObj(frame.record);
+        const followUps = Array.isArray(rec?.followUps) ? rec.followUps : [];
+        const lastTurn = followUps.length > 0 ? asObj(followUps[followUps.length - 1]) : undefined;
+        const answer = asStr(lastTurn?.answer) ?? asStr(frame.answer) ?? asStr(rec?.answer);
+        const question = asStr(lastTurn?.question) ?? asStr(frame.question) ?? asStr(rec?.question);
+        const topicId = asStr(frame.recordId) ?? asStr(rec?.id) ?? asStr(frame.topicId) ?? asStr(rec?.topicId);
+        const status = asStr(rec?.status);
+        const stillStreaming = status === 'running' || status === 'starting';
         set((st) => {
           const prev = st.btwPanel && pathsEqual(st.btwPanel.sessionPath, rawTargetPath)
             ? st.btwPanel
-            : { open: true, sessionPath: rawTargetPath, question: '', answer: '', streaming: false, topicId };
+            : { open: true, sessionPath: rawTargetPath, question: '', answer: '', streaming: stillStreaming, topicId };
           return {
             btwPanel: {
               ...prev,
               open: true,
-              streaming: false,
+              streaming: stillStreaming,
               topicId: topicId ?? prev.topicId,
               question: question ?? prev.question,
-              answer: answer ?? prev.answer,
+              answer: (answer !== undefined && (answer !== '' || !stillStreaming)) ? answer : prev.answer,
             },
           };
         });

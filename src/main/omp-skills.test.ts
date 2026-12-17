@@ -128,4 +128,61 @@ describe('listSkills 扫描边界', () => {
     const list = await listSkills();
     expect(list.find((s) => s.name === 'bom')?.description).toBe('has bom');
   });
+
+  it('omp 19.3.0+ 扫描 ~/.omp/agent/skills、~/.agent/skills、managed-skills，同名按优先级覆盖并标记 ~/.claude 为 legacyUnloaded', async () => {
+    const ompDir = path.join(agentDir, 'skills', 'native-first');
+    const agentsDup = path.join(tmpRoot, '.agents', 'skills', 'native-first');
+    const dotAgentDir = path.join(tmpRoot, '.agent', 'skills', 'from-dot-agent');
+    const managedDir = path.join(agentDir, 'managed-skills', 'auto-learned');
+    const claudeDir = path.join(tmpRoot, '.claude', 'skills', 'legacy-claude');
+    for (const [d, desc] of [
+      [ompDir, 'from omp'],
+      [agentsDup, 'from agents'],
+      [dotAgentDir, 'from dot agent'],
+      [managedDir, 'from managed'],
+      [claudeDir, 'from claude'],
+    ] as const) {
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, 'SKILL.md'), `---\nname: ${path.basename(d)}\ndescription: ${desc}\n---\n`, 'utf8');
+    }
+
+    const list197 = await listSkills({ ompVersion: '19.7.0' });
+    expect(list197.find((s) => s.name === 'native-first')).toMatchObject({ source: 'omp', description: 'from omp' });
+    expect(list197.find((s) => s.name === 'from-dot-agent')).toMatchObject({ source: 'agent', description: 'from dot agent' });
+    expect(list197.find((s) => s.name === 'auto-learned')).toMatchObject({ source: 'managed', description: 'from managed' });
+    expect(list197.find((s) => s.name === 'legacy-claude')).toMatchObject({
+      source: 'claude',
+      legacyUnloaded: true,
+      providerDisabled: true,
+    });
+
+    const list191 = await listSkills({ ompVersion: '19.1.1' });
+    expect(list191.find((s) => s.name === 'legacy-claude')?.legacyUnloaded).toBeUndefined();
+    expect(list191.find((s) => s.name === 'legacy-claude')?.providerDisabled).toBeUndefined();
+  });
+
+  it('disabledProviders 与 skills.enableAgentsUser 生效，废弃键 enabledProviders 不再误禁用', async () => {
+    fs.writeFileSync(
+      configPath,
+      [
+        'enabledProviders:',
+        '  - claude',
+        'disabledProviders:',
+        '  - native',
+        'skills:',
+        '  enableAgentsUser: false',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    const nativeDir = path.join(agentDir, 'skills', 's-native');
+    const agentsDir = path.join(tmpRoot, '.agents', 'skills', 's-agents');
+    for (const d of [nativeDir, agentsDir]) {
+      fs.mkdirSync(d, { recursive: true });
+      fs.writeFileSync(path.join(d, 'SKILL.md'), `---\nname: ${path.basename(d)}\n---\n`, 'utf8');
+    }
+    const list = await listSkills({ ompVersion: '19.7.0' });
+    expect(list.find((s) => s.name === 's-native')?.providerDisabled).toBe(true);
+    expect(list.find((s) => s.name === 's-agents')?.providerDisabled).toBe(true);
+  });
 });

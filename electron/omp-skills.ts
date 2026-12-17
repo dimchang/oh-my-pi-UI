@@ -4,8 +4,10 @@
  * 事实依据（官网文档 + 本机实测 2026-08-03）：
  * - config.yml 的 skills.ignoredSkills 按技能名过滤（glob），**新进程启动时生效**（实测：运行中进程
  *   不动态重读，开关后需重启会话进程才真正禁用 /skill:<name>）。
- * - 技能目录含 SKILL.md（front-matter 有 name/description/...），发现根包括：
- *   ~/.agents/skills、~/.claude/skills、~/.codex/skills（顶层目录）+ skills.customDirectories。
+ * - 技能目录含 SKILL.md（front-matter 有 name/description/...），发现根按 omp 19.3.0+ 优先级：
+ *   ~/.omp/agent/skills（native，最高优先）、~/.agent/skills & ~/.agents/skills（agents）、
+ *   ~/.omp/agent/managed-skills（auto-learn 托管，最低优先）、skills.customDirectories；
+ *   ~/.claude/skills 与 ~/.codex/skills 仅作旧目录迁移提示（omp >= 19.3.0 不再加载用户级配置）。
  * - 卸载 = 把技能目录移到 ~/.omp/agent/skills-trash/<name>-<时间戳>（可恢复），并加入 ignoredSkills
  *   防止其它目录里的同名副本被重新发现。
  *
@@ -28,14 +30,41 @@ function userHome(): string {
   return h ? expandHomeDir(h) : os.homedir();
 }
 
-/** 技能发现根目录（对应 omp 的 agents/claude/codex 三个 user provider；custom 目录单独合并） */
-function baseSkillRoots(): Array<{ root: string; provider?: string }> {
+interface SkillRootEntry {
+  root: string;
+  source: string;
+  provider?: string;
+  /** omp 19.3.0+ 已停止加载的用户级第三方目录（仅保留只读扫描用于迁移提示与卸载清理） */
+  legacyUserProvider?: boolean;
+  /** 对应 config.yml 的 skills.* 用户级总开关 */
+  skillSwitch?: 'enableAgentsUser';
+}
+
+/** 技能发现根目录（按 omp 19.3.0+ 优先级从高到低排布；custom 目录单独合并） */
+function baseSkillRoots(): SkillRootEntry[] {
   const home = userHome();
+  const agentDir = getAgentDir();
   return [
-    { root: path.join(home, '.agents', 'skills') },
-    { root: path.join(home, '.claude', 'skills'), provider: 'claude' },
-    { root: path.join(home, '.codex', 'skills'), provider: 'codex' },
+    { root: path.join(agentDir, 'skills'), source: 'omp', provider: 'native' },
+    { root: path.join(home, '.agent', 'skills'), source: 'agent', provider: 'agents', skillSwitch: 'enableAgentsUser' },
+    { root: path.join(home, '.agents', 'skills'), source: 'agents', provider: 'agents', skillSwitch: 'enableAgentsUser' },
+    { root: path.join(agentDir, 'managed-skills'), source: 'managed', provider: 'omp-managed' },
+    { root: path.join(home, '.claude', 'skills'), source: 'claude', provider: 'claude', legacyUserProvider: true },
+    { root: path.join(home, '.codex', 'skills'), source: 'codex', provider: 'codex', legacyUserProvider: true },
   ];
+}
+
+/** 解析 semver 前三段并判断是否 >= (major, minor, patch)；未知版本默认按新版（>= 19.3.0）处理 */
+function isOmpAtLeast(version: string | undefined, major: number, minor: number, patch = 0): boolean {
+  if (!version || !version.trim() || version === 'unknown') return true;
+  const m = /(\d+)\.(\d+)(?:\.(\d+))?/.exec(version);
+  if (!m) return true;
+  const a = Number(m[1]);
+  const b = Number(m[2]);
+  const c = m[3] ? Number(m[3]) : 0;
+  if (a !== major) return a > major;
+  if (b !== minor) return b > minor;
+  return c >= patch;
 }
 
 const ESCAPE_RE = new RegExp("[.*+?^${}()|[\\]\\\\]", "g");
@@ -68,9 +97,12 @@ export interface SkillConfigState {
   ignoredSkills: string[];
   manualSkills: string[];
   customDirectories: string[];
-  /** omp 18.15.0+：第三方源白名单（undefined 表示未显式配置；数组存在时不在列表内的第三方源可能被 omp 门控） */
-  enabledProviders?: string[];
+  /** omp 19.3.0+ 仍生效的 provider 禁用列表（capability/index.ts 读取） */
   disabledProviders: string[];
+  /** config.yml skills.enabled（默认 true） */
+  skillsEnabled: boolean;
+  /** config.yml skills.enableAgentsUser（默认 true） */
+  enableAgentsUser: boolean;
 }
 export async function readSkillConfig(): Promise<SkillConfigState> {
   const file = await resolveConfigFile();
@@ -83,6 +115,8 @@ export async function readSkillConfig(): Promise<SkillConfigState> {
     // 文件不存在 → 空配置
   }
   const skills = (obj.skills ?? {}) as {
+    enabled?: unknown;
+    enableAgentsUser?: unknown;
     ignoredSkills?: unknown;
     manualSkills?: unknown;
     customDirectories?: unknown;
@@ -95,8 +129,9 @@ export async function readSkillConfig(): Promise<SkillConfigState> {
     manualSkills: asStrings(skills.manualSkills),
     // omp 18.12.3+：skills.customDirectories 支持 ~/ 展开
     customDirectories: asStrings(skills.customDirectories).map((d) => expandHomeDir(d, home)),
-    enabledProviders: Array.isArray(obj.enabledProviders) ? asStrings(obj.enabledProviders) : undefined,
     disabledProviders: asStrings(obj.disabledProviders),
+    skillsEnabled: skills.enabled !== false,
+    enableAgentsUser: skills.enableAgentsUser !== false,
   };
 }
 
@@ -148,16 +183,16 @@ function parseSkillMd(raw: string): { metadata: Record<string, unknown>; body: s
   return { metadata, body: raw.slice(m[0].length) };
 }
 
-/** 扫描所有技能根，返回 name → { dir, source, provider }（同名取第一个找到的） */
+/** 扫描所有技能根，返回 name → { dir, source, provider, legacyUserProvider, skillSwitch }（同名取最高优先级） */
 async function scanSkillDirs(
   customDirs: string[],
-): Promise<Map<string, { dir: string; source: string; provider?: string }>> {
-  const roots: Array<{ root: string; provider?: string }> = [
+): Promise<Map<string, { dir: string; source: string; provider?: string; legacyUserProvider?: boolean; skillSwitch?: 'enableAgentsUser' }>> {
+  const roots: SkillRootEntry[] = [
     ...baseSkillRoots(),
-    ...customDirs.map((root) => ({ root })),
+    ...customDirs.map((root) => ({ root, source: path.basename(root) || 'custom' })),
   ];
-  const out = new Map<string, { dir: string; source: string; provider?: string }>();
-  for (const { root, provider } of roots) {
+  const out = new Map<string, { dir: string; source: string; provider?: string; legacyUserProvider?: boolean; skillSwitch?: 'enableAgentsUser' }>();
+  for (const { root, source, provider, legacyUserProvider, skillSwitch } of roots) {
     let entries: fs.Dirent[] = [];
     try {
       entries = await fs.promises.readdir(root, { withFileTypes: true });
@@ -170,7 +205,9 @@ async function scanSkillDirs(
       if (!e.isDirectory() && !e.isSymbolicLink()) continue;
       const dir = path.join(root, e.name);
       if (!(await fileExists(path.join(dir, 'SKILL.md')))) continue;
-      if (!out.has(e.name)) out.set(e.name, { dir, source: provider ?? path.basename(root), provider });
+      if (!out.has(e.name)) {
+        out.set(e.name, { dir, source, provider, legacyUserProvider, skillSwitch });
+      }
     }
   }
   return out;
@@ -193,17 +230,21 @@ function validateSkillName(name: string): void {
   }
 }
 
-function isProviderDisabled(cfg: SkillConfigState, provider?: string): boolean {
-  if (!provider) return false;
-  if (cfg.disabledProviders.includes(provider)) return true;
-  if (cfg.enabledProviders !== undefined && !cfg.enabledProviders.includes(provider)) return true;
+function isProviderDisabled(
+  cfg: SkillConfigState,
+  info: { provider?: string; skillSwitch?: 'enableAgentsUser' },
+): boolean {
+  if (!cfg.skillsEnabled) return true;
+  if (info.skillSwitch === 'enableAgentsUser' && !cfg.enableAgentsUser) return true;
+  if (info.provider && cfg.disabledProviders.includes(info.provider)) return true;
   return false;
 }
 
 /** 列出已安装技能（含已停用）：目录扫描 + config 启停状态 */
-export async function listSkills(): Promise<SkillInfo[]> {
+export async function listSkills(options?: { ompVersion?: string }): Promise<SkillInfo[]> {
   const cfg = await readSkillConfig();
   const dirs = await scanSkillDirs(cfg.customDirectories);
+  const dropLegacyUser = isOmpAtLeast(options?.ompVersion, 19, 3, 0);
   const out: SkillInfo[] = [];
   for (const [name, info] of dirs) {
     let description: string | undefined;
@@ -215,7 +256,8 @@ export async function listSkills(): Promise<SkillInfo[]> {
       // 读不到描述不阻塞
     }
     const manual = isIgnored(cfg.manualSkills, name) || undefined;
-    const providerDisabled = isProviderDisabled(cfg, info.provider) || undefined;
+    const legacyUnloaded = (dropLegacyUser && info.legacyUserProvider) || undefined;
+    const providerDisabled = (legacyUnloaded || isProviderDisabled(cfg, info)) || undefined;
     out.push({
       name,
       description,
@@ -224,6 +266,7 @@ export async function listSkills(): Promise<SkillInfo[]> {
       source: info.source,
       ...(manual ? { manual: true } : {}),
       ...(providerDisabled ? { providerDisabled: true } : {}),
+      ...(legacyUnloaded ? { legacyUnloaded: true } : {}),
     });
   }
   out.sort((a, b) => a.name.localeCompare(b.name));

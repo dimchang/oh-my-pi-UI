@@ -7,6 +7,7 @@ import type { ModelInfo, ThinkingLevel } from '../../shared/rpc-types';
 const LEVELS: { value: ThinkingLevel; label: string; desc: string }[] = [
   { value: 'off', label: '关闭', desc: '不思考' },
   { value: 'auto', label: '自动', desc: '按任务复杂度自动选择（omp 19+）' },
+  { value: 'persistent', label: '持久', desc: '使用持久思考深度（omp 19.6+）' },
   { value: 'minimal', label: '极简', desc: '仅在必要时思考' },
   { value: 'low', label: '低', desc: '轻度思考' },
   { value: 'medium', label: '中', desc: '平衡' },
@@ -17,6 +18,7 @@ const LEVELS: { value: ThinkingLevel; label: string; desc: string }[] = [
 
 export const ThinkingPicker: React.FC = () => {
   const level = useApp((s) => s.thinkingLevel);
+  const availableLevels = useApp((s) => s.availableThinkingLevels);
   const model = useApp((s) => s.model);
   const [open, setOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
@@ -66,9 +68,14 @@ export const ThinkingPicker: React.FC = () => {
   if (!model) return null;
   const supported = model.thinking?.efforts;
   // omp 侧不支持思考时，除「关闭」外的档位一律不可选 —— 选也只会被 clamp 回 off（历史误导点）
-  // 'auto'（omp 19.0+）由运行时动态选档，只要模型支持思考即允许选择
-  const isSupported = (v: ThinkingLevel) =>
-    v === 'off' || (runtimeOk && (v === 'auto' || !supported || supported.includes(v)));
+  // R7：优先使用 get_state.thinkingLevels（omp 19.x 真实支持的档位列表）；缺失时回退到 runtimeOk + efforts
+  const isSupported = (v: ThinkingLevel) => {
+    if (v === 'off') return true;
+    if (availableLevels && availableLevels.length > 0) {
+      return availableLevels.includes(v);
+    }
+    return runtimeOk && (v === 'auto' || v === 'persistent' || !supported || supported.includes(v));
+  };
 
   const pick = (l: ThinkingLevel) => {
     if (!isSupported(l)) return;

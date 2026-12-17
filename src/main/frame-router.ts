@@ -80,6 +80,11 @@ export class FrameRouter {
         }
       } else {
         this.deps.onLog(`[unmatched-response] command=${resp.command} success=${resp.success} ${resp.error ?? ''}`);
+        // R4/C1：omp 对 resume / prompt / abort_and_prompt 的异步失败会在原 success 后补发同 id 的迟到 error 帧，
+        // 此时 id 已出 pending；透传给渲染层以便展示错误提示而非静默吞掉。
+        if (!resp.success && resp.error) {
+          this.deps.pushEvent(frame);
+        }
       }
       return;
     }

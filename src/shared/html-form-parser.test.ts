@@ -119,4 +119,80 @@ describe('html-form-parser (OMP 19.1.0+ ask HTML form)', () => {
     const pre = parsed.nodes.find((n) => n.kind === 'pre');
     expect(pre).toEqual({ kind: 'pre', text: 'const x = 1;' });
   });
+
+  it('OMP 19.4.0+ <booldeck>/<card> 解析与三态序列化（true/false 保留，跳过省略 key，卡片内控件被丢弃）', () => {
+    const html = `
+      <form>
+        <booldeck yes="通过" no="驳回">
+          <card name="c1">
+            <h4>项 1</h4>
+            <p>允许修改 API？</p>
+            <input type="text" name="ignored_inside_card" value="x" />
+          </card>
+          <card name="c2" yes="保留" no="删除">
+            <p>保留兼容层？</p>
+          </card>
+          <card name="c3">
+            <p>跳过此项</p>
+          </card>
+        </booldeck>
+      </form>
+    `;
+    const parsed = parseHtmlForm(html);
+    const deck = parsed.nodes.find((n) => n.kind === 'booldeck');
+    expect(deck && deck.kind === 'booldeck' ? deck.cards : []).toHaveLength(3);
+    if (deck && deck.kind === 'booldeck') {
+      expect(deck.cards[0]!.yesLabel).toBe('通过');
+      expect(deck.cards[0]!.noLabel).toBe('驳回');
+      expect(deck.cards[1]!.yesLabel).toBe('保留');
+      expect(deck.cards[1]!.noLabel).toBe('删除');
+      // 卡片内控件被忽略
+      expect(deck.cards[0]!.children.some((n) => n.kind === 'input')).toBe(false);
+    }
+    // 初始值为空（未作答默认跳过，不带 key）
+    expect(parsed.initialValues).toEqual({});
+    expect(parsed.fieldMeta.c1?.kind).toBe('boolcard');
+    expect(parsed.fieldMeta.c2?.kind).toBe('boolcard');
+    expect(parsed.fieldMeta.c3?.kind).toBe('boolcard');
+    expect(parsed.fieldMeta.ignored_inside_card).toBeUndefined();
+
+    const serialized = serializeFormData(
+      { c1: true, c2: false, c3: 'invalid' as unknown as boolean },
+      parsed.fieldMeta,
+    );
+    expect(serialized).toEqual({ c1: true, c2: false });
+    expect('c3' in serialized).toBe(false);
+  });
+
+  it('含内嵌控件的 <table> 保留控件（决策矩阵不吞 radio/input），并借用列头作为无标签控件标签', () => {
+    const html = `
+      <form>
+        <table>
+          <thead>
+            <tr><th>功能</th><th>启用</th><th>禁用</th><th>备注</th></tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td>缓存</td>
+              <td><input type="radio" name="cache" value="on" checked /></td>
+              <td><input type="radio" name="cache" value="off" /></td>
+              <td><input type="text" name="cache_note" value="redis" /></td>
+            </tr>
+          </tbody>
+        </table>
+      </form>
+    `;
+    const parsed = parseHtmlForm(html);
+    const tbl = parsed.nodes.find((n) => n.kind === 'control-table');
+    expect(tbl?.kind).toBe('control-table');
+    if (tbl && tbl.kind === 'control-table') {
+      expect(tbl.headers).toEqual(['功能', '启用', '禁用', '备注']);
+      expect(tbl.rows).toHaveLength(1);
+      const row = tbl.rows[0]!;
+      expect(row[1]![0]).toMatchObject({ kind: 'radio', name: 'cache', value: 'on', label: '启用', checked: true });
+      expect(row[2]![0]).toMatchObject({ kind: 'radio', name: 'cache', value: 'off', label: '禁用', checked: false });
+      expect(row[3]![0]).toMatchObject({ kind: 'input', name: 'cache_note', label: '备注', defaultValue: 'redis' });
+    }
+    expect(parsed.initialValues).toEqual({ cache: 'on', cache_note: 'redis' });
+  });
 });

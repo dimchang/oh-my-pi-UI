@@ -271,4 +271,14 @@ describe('OmpBackendService', () => {
     );
     expect(broadcasts.filter((b) => b.channel === IPC.RemotePromptSent)).toHaveLength(0);
   });
+
+  it('persists and reloads showIntermediateText boolean in workspaces.json', async () => {
+    await service.saveWorkspaces({ version: 1, workspaces: [], currentId: null, showIntermediateText: false }, 1);
+    const loaded1 = await service.getWorkspaces();
+    expect(loaded1.file.showIntermediateText).toBe(false);
+
+    await service.saveWorkspaces({ version: 1, workspaces: [], currentId: null, showIntermediateText: true }, 2);
+    const loaded2 = await service.getWorkspaces();
+    expect(loaded2.file.showIntermediateText).toBe(true);
+  });
 });

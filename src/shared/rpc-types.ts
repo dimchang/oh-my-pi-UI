@@ -25,6 +25,10 @@ export interface TextContent {
 export interface ThinkingContent {
   type: 'thinking';
   thinking: string;
+  /** omp 19.4.1+：该思考块耗时（毫秒） */
+  duration?: number;
+  summary?: boolean;
+  narration?: boolean;
 }
 
 export interface ToolCallContent {
@@ -209,13 +213,29 @@ export interface SetSessionNameCommand extends RpcCommandBase {
 
 export interface LoginCommand extends RpcCommandBase {
   type: 'login';
-  provider: string;
+  providerId: string;
+}
+
+export interface SetTodosCommand extends RpcCommandBase {
+  type: 'set_todos';
+  phases: Array<{ name: string; tasks: TodoItem[] }>;
+}
+
+export interface GetLogoutAccountsCommand extends RpcCommandBase {
+  type: 'get_logout_accounts';
+  providerId: string;
 }
 
 export interface LogoutCommand extends RpcCommandBase {
   type: 'logout';
-  provider: string;
-  accountId?: string;
+  providerId: string;
+  credentialId?: number;
+}
+
+export interface LogoutResponseData {
+  remainingSource?: string;
+  /** omp 19.3.0+：本地凭证已清除，但上游 OAuth revoke 失败时附带的非致命错误 */
+  signOutError?: string;
 }
 
 export interface SetThinkingLevelCommand extends RpcCommandBase {
@@ -242,10 +262,22 @@ export interface SetEventFilterCommand extends RpcCommandBase {
 
 export interface RemoveQueuedMessageCommand extends RpcCommandBase {
   type: 'remove_queued_message';
-  queue?: 'steering' | 'followUp' | 'follow_up';
-  index?: number;
-  text?: string;
-  [k: string]: unknown;
+  message: string;
+  queue: 'steering' | 'followUp';
+}
+
+export interface PromoteQueuedMessageCommand extends RpcCommandBase {
+  type: 'promote_queued_message';
+  message: string;
+}
+
+export interface ResumeCommand extends RpcCommandBase {
+  type: 'resume';
+}
+
+export interface ExportHtmlCommand extends RpcCommandBase {
+  type: 'export_html';
+  outputPath?: string;
 }
 
 export interface AbortAndRestoreQueueCommand extends RpcCommandBase {
@@ -276,14 +308,14 @@ export interface SetLabelCommand extends RpcCommandBase {
 
 export interface BtwCommand extends RpcCommandBase {
   type: 'btw';
-  message: string;
-  topicId?: string;
-  images?: RpcImage[];
+  question: string;
+  recordId?: string;
+  inject?: boolean;
 }
 
 export interface BtwCancelCommand extends RpcCommandBase {
   type: 'btw_cancel';
-  topicId?: string;
+  recordId?: string;
 }
 
 export interface ExtensionUIResponseCommand extends RpcCommandBase {
@@ -307,12 +339,17 @@ export type RpcCommand =
   | OpenSessionCommand
   | SetSessionNameCommand
   | LoginCommand
+  | SetTodosCommand
+  | GetLogoutAccountsCommand
   | LogoutCommand
   | SetThinkingLevelCommand
   | SetFastModeCommand
   | SetSlowModeCommand
   | SetEventFilterCommand
   | RemoveQueuedMessageCommand
+  | PromoteQueuedMessageCommand
+  | ResumeCommand
+  | ExportHtmlCommand
   | AbortAndRestoreQueueCommand
   | GetSessionLeaseCommand
   | NavigateTreeCommand
@@ -395,8 +432,22 @@ export interface ToolExecutionEndEvent {
 }
 
 export interface NoticeEvent { type: 'notice'; message?: string; level?: string; [k: string]: unknown; }
-/** 实测帧：{"type":"thinking_level_changed","thinkingLevel":"low"} —— 字段是 thinkingLevel */
-export interface ThinkingLevelChangedEvent { type: 'thinking_level_changed'; thinkingLevel?: ThinkingLevel; [k: string]: unknown; }
+/** 实测帧：{"type":"thinking_level_changed","thinkingLevel":"low","configured":"auto","resolved":"medium"} */
+export interface ThinkingLevelChangedEvent {
+  type: 'thinking_level_changed';
+  thinkingLevel?: ThinkingLevel;
+  configured?: ThinkingLevel;
+  resolved?: ThinkingLevel;
+  [k: string]: unknown;
+}
+
+/** 内置命令或扩展修改模型/思考等级后的配置更新推送 */
+export interface ConfigUpdateEvent {
+  type: 'config_update';
+  model?: ModelInfo;
+  thinkingLevel?: ThinkingLevel;
+  [k: string]: unknown;
+}
 
 /** omp 18.13.3+：手动压缩（/compact、RPC compact）进度事件 */
 export interface ManualCompactionStartEvent { type: 'manual_compaction_start'; [k: string]: unknown; }
@@ -406,6 +457,8 @@ export interface ManualCompactionEndEvent { type: 'manual_compaction_end'; [k: s
 export interface QueuedMessagesSnapshot {
   steering?: string[];
   followUp?: string[];
+  /** 已进入流式响应或即将送出、remove_queued_message 无法触达的前导 steering 数量 */
+  liveSteered?: number;
   [k: string]: unknown;
 }
 export interface QueueUpdateEvent {
@@ -424,7 +477,7 @@ export type AgentSessionEvent =
   | AgentStartEvent | AgentEndEvent | TurnStartEvent | TurnEndEvent
   | MessageStartEvent | MessageUpdateEvent | MessageEndEvent
   | ToolExecutionStartEvent | ToolExecutionUpdateEvent | ToolExecutionEndEvent
-  | NoticeEvent | ThinkingLevelChangedEvent
+  | NoticeEvent | ThinkingLevelChangedEvent | ConfigUpdateEvent
   | ManualCompactionStartEvent | ManualCompactionEndEvent
   | QueueUpdateEvent | BtwDeltaEvent | BtwRecordEvent
   | { type: string; [k: string]: unknown }; // 兜底：auto_compaction_*/auto_retry_*/todo_* 等
@@ -449,6 +502,10 @@ export interface ExtensionUIOption {
  *  但 type schema 早期定义成了对象。兼容两种形态：碰到 string 就当作 label=value。 */
 export type ExtensionUIOptionItem = string | ExtensionUIOption;
 
+export interface RpcSelectOptionDetail {
+  description?: string;
+}
+
 export interface RpcExtensionUIRequest {
   type: 'extension_ui_request';
   id: string;
@@ -466,6 +523,9 @@ export interface RpcExtensionUIRequest {
   selectionMarker?: string;
   checkedIndices?: number[];
   markableCount?: number;
+  /** omp 19.5.1+：select 审阅确认语义（approval: true）及每项补充详情（上游为 { description?: string }[]） */
+  approval?: boolean;
+  optionDetails?: Array<string | RpcSelectOptionDetail>;
   /** omp 19.1.0+：method === 'form' 整页 HTML 表单 */
   html?: string;
   timeout?: number;
@@ -520,8 +580,8 @@ export type OmpFrame =
 // get_state 的 data（实测字段）
 // ---------------------------------------------------------------------------
 
-/** omp 18.3.4 / 19.1.0+ 新增 'auto'（按任务复杂度自动选择思考深度） */
-export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto';
+/** omp 19.1.0+ 新增 'auto'，omp 19.6.0+ 新增 'persistent'（不含 'inherit'，该值不会出现在 wire 上） */
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'auto' | 'persistent';
 
 export interface ModelInfo {
   id: string;
@@ -563,6 +623,12 @@ export interface TodoPhase { phase: string; items?: TodoItem[]; [k: string]: unk
 export interface RpcSessionState {
   model?: ModelInfo;
   thinkingLevel?: ThinkingLevel;
+  /** omp 19.x：用户配置的选择器档位（如 auto / persistent），与解析后生效的 thinkingLevel 区分 */
+  configuredThinkingLevel?: ThinkingLevel;
+  /** omp 19.x：当前模型实际可选的思考档位列表 */
+  thinkingLevels?: ThinkingLevel[];
+  /** omp 19.4.8+：续跑快捷键集合（如 ['.', 'c']） */
+  continueShortcuts?: string[];
   isStreaming: boolean;
   isCompacting?: boolean;
   sessionId?: string;

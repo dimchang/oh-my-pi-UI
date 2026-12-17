@@ -133,16 +133,54 @@ export interface TurnTextBlock {
 
 export type TurnBlock = TurnFoldBlock | TurnTextBlock;
 
-/** 把回合内所有 assistant 消息按时间线切成交替的「折叠段（thinking/tool）」与「正文段（text）」。
+export interface BuildTurnBlocksOptions {
+  /** 是否在正文直接展示中间对话（与 toolCall 同条的 narration 文本）。
+   *  - true（默认）：显示中间对话，仅折叠 thinking 与 tool 调用；
+   *  - false：折叠中间对话，将 narration 文本一并收进折叠段，仅在折叠外保留最终回复
+   *    （回合已结束且无最终回复时兜底提升末条文本）。 */
+  showIntermediateText?: boolean;
+}
+
+/** 把回合内所有 assistant 消息按时间线切成交替的「折叠段」与「正文段」。
  *
  *  规则：
- *  - 连续的 thinking / tool 合并进同一条折叠段，避免大回合拆出上百条折叠行；
- *  - 任意非空白 text（包括中间计划、阶段结论、工具前说明与最终回复）独立成正文段常驻展示，
+ *  - 连续的 thinking / tool（以及 showIntermediateText=false 时的 narration 文本）合并进同一条折叠段，
+ *    避免大回合拆出上百条折叠行；
+ *  - showIntermediateText=true（默认）时，任意非空白 text 均独立成正文段常驻展示，
  *    彻底杜绝「流式出来后触发 toolCall 一闪而过」的问题；
+ *  - showIntermediateText=false 时，带 narration 标记的中间文本收进折叠段，正文仅留最终回复；
+ *    若回合已结束却无非 narration 正文（被打断/停止），兜底提升最后一条含文本消息的正文；
  *  - 纯空白 text 不切分折叠段，避免视觉空白把相邻思考过程拆成两行；
  *  - 每条 assistant 消息的用量/步数仅计入其首次贡献的折叠段，避免同一条 `[thinking, text, tool]`
  *    消息在前后两段重复统计 tokens 与步数。 */
-export function buildTurnBlocks(msgs: ChatMessage[]): TurnBlock[] {
+export function buildTurnBlocks(
+  msgs: ChatMessage[],
+  opts?: BuildTurnBlocksOptions,
+): TurnBlock[] {
+  const showIntermediate = opts?.showIntermediateText ?? true;
+
+  // showIntermediate=false 时的被打断兜底：回合已结束且无任何非 narration 文本时，
+  // 提升最后一条含非空白文本的消息的 text part，避免整轮只剩一条折叠条、正文为空。
+  const promotedTexts = new Set<TextPart>();
+  if (!showIntermediate) {
+    const turnStreaming = msgs.some(
+      (m) => m.streaming || m.parts.some((p) => p.kind === 'tool' && p.status === 'running'),
+    );
+    const hasFinalText = msgs.some((m) =>
+      m.parts.some((p) => p.kind === 'text' && !p.narration && p.text.trim() !== ''),
+    );
+    if (!hasFinalText && !turnStreaming) {
+      for (let i = msgs.length - 1; i >= 0; i--) {
+        const texts = msgs[i]!.parts.filter(
+          (p): p is TextPart => p.kind === 'text' && p.text.trim() !== '',
+        );
+        if (texts.length === 0) continue;
+        for (const t of texts) promotedTexts.add(t);
+        break;
+      }
+    }
+  }
+
   type RawFold = {
     kind: 'fold';
     key: string;
@@ -161,6 +199,31 @@ export function buildTurnBlocks(msgs: ChatMessage[]): TurnBlock[] {
   const raw: (RawFold | RawText)[] = [];
   const countedForStats = new Set<ChatMessage>();
 
+  const pushFold = (m: ChatMessage, p: MessagePart, partKey: string) => {
+    const last = raw[raw.length - 1];
+    let fold: RawFold;
+    if (last && last.kind === 'fold') {
+      fold = last;
+    } else {
+      fold = {
+        kind: 'fold',
+        key: partKey,
+        parts: [],
+        statsMsgs: [],
+        hasStreamingMsg: false,
+        hasRunningTool: false,
+      };
+      raw.push(fold);
+    }
+    fold.parts.push(p);
+    if (!countedForStats.has(m)) {
+      countedForStats.add(m);
+      fold.statsMsgs.push(m);
+    }
+    if (m.streaming) fold.hasStreamingMsg = true;
+    if (p.kind === 'tool' && p.status === 'running') fold.hasRunningTool = true;
+  };
+
   for (const m of msgs) {
     let textOrd = 0;
     let thinkOrd = 0;
@@ -168,6 +231,11 @@ export function buildTurnBlocks(msgs: ChatMessage[]): TurnBlock[] {
       if (p.kind === 'text') {
         const ord = textOrd++;
         if (p.text.trim() === '') continue;
+        const shouldFold = !showIntermediate && Boolean(p.narration) && !promotedTexts.has(p);
+        if (shouldFold) {
+          pushFold(m, p, `fold-text-${m.id}-${ord}`);
+          continue;
+        }
         const last = raw[raw.length - 1];
         if (last && last.kind === 'text') {
           last.parts.push(p);
@@ -184,28 +252,7 @@ export function buildTurnBlocks(msgs: ChatMessage[]): TurnBlock[] {
         const partKey = p.kind === 'tool'
           ? `fold-tool-${m.id}-${p.toolCallId}`
           : `fold-think-${m.id}-${thinkOrd++}`;
-        const last = raw[raw.length - 1];
-        let fold: RawFold;
-        if (last && last.kind === 'fold') {
-          fold = last;
-        } else {
-          fold = {
-            kind: 'fold',
-            key: partKey,
-            parts: [],
-            statsMsgs: [],
-            hasStreamingMsg: false,
-            hasRunningTool: false,
-          };
-          raw.push(fold);
-        }
-        fold.parts.push(p);
-        if (!countedForStats.has(m)) {
-          countedForStats.add(m);
-          fold.statsMsgs.push(m);
-        }
-        if (m.streaming) fold.hasStreamingMsg = true;
-        if (p.kind === 'tool' && p.status === 'running') fold.hasRunningTool = true;
+        pushFold(m, p, partKey);
       }
     }
   }

@@ -180,7 +180,8 @@ export default function App(): React.ReactElement {
         useApp.getState().setState({
           ...(isCurrent ? {
             model: d.model,
-            thinkingLevel: d.thinkingLevel,
+            thinkingLevel: d.configuredThinkingLevel ?? d.thinkingLevel,
+            availableThinkingLevels: d.thinkingLevels,
             contextUsage: d.contextUsage,
             tokensPerSecond: d.tokensPerSecond,
             sessionId: d.sessionId,
@@ -749,10 +750,44 @@ export default function App(): React.ReactElement {
         }
         return;
       }
+      if (f.type === 'response') {
+        // R4/C1/N9：仅对 resume 的迟到 error 帧弹 toast 并标红（prompt 失败已有 message_end 聊天流错误块，避免双重上报）
+        const resp = frame as { command?: string; success?: boolean; error?: string };
+        if (resp.success === false && resp.error && resp.command === 'resume') {
+          if (sp) useApp.getState().markSessionError(sp, resp.error);
+          pushToast(`恢复中断回合失败：${resp.error}`, 'error');
+        }
+        return;
+      }
       if (f.type === 'thinking_level_changed') {
-        const t = frame as { thinkingLevel?: import('../shared/rpc-types').ThinkingLevel };
-        if (t.thinkingLevel && sp === useApp.getState().currentSessionPath) {
-          st.setState({ thinkingLevel: t.thinkingLevel });
+        const t = frame as {
+          thinkingLevel?: import('../shared/rpc-types').ThinkingLevel;
+          configured?: import('../shared/rpc-types').ThinkingLevel;
+        };
+        const nextLevel = t.configured ?? t.thinkingLevel;
+        if (nextLevel && sp === useApp.getState().currentSessionPath) {
+          st.setState({ thinkingLevel: nextLevel });
+        }
+        return;
+      }
+      if (f.type === 'model_changed') {
+        // N10：切模型后通过 refreshState 同步最新 availableThinkingLevels / configuredThinkingLevel
+        if (sp && sp === useApp.getState().currentSessionPath) {
+          void refreshState(sp);
+        }
+        return;
+      }
+      if (f.type === 'config_update') {
+        const c = frame as {
+          model?: import('../shared/rpc-types').ModelInfo;
+          thinkingLevel?: import('../shared/rpc-types').ThinkingLevel;
+        };
+        if (sp === useApp.getState().currentSessionPath) {
+          const patch: Partial<Parameters<typeof st.setState>[0]> = {};
+          if (c.model) patch.model = c.model;
+          if (c.thinkingLevel) patch.thinkingLevel = c.thinkingLevel;
+          if (Object.keys(patch).length > 0) st.setState(patch);
+          if (c.model && sp) void refreshState(sp);
         }
         return;
       }
@@ -1140,16 +1175,19 @@ export default function App(): React.ReactElement {
           pushToast(`/btw 失败：${res.error ?? '当前 omp 版本不支持'}`, 'error');
           return;
         }
-        const ans = (res.data as { answer?: string } | undefined)?.answer;
-        if (ans) {
+        const rec = (res.data as { record?: { id?: string; answer?: string; status?: string }; answer?: string } | undefined)?.record;
+        const ans = rec?.answer ?? (res.data as { answer?: string } | undefined)?.answer;
+        const recordId = rec?.id;
+        if (ans || recordId) {
           const cur = useApp.getState().btwPanel;
+          const stillStreaming = rec?.status === 'running' || rec?.status === 'starting';
           useApp.getState().setBtwPanel({
             open: true,
             sessionPath: key,
             question,
-            answer: ans,
-            streaming: false,
-            topicId: cur?.topicId,
+            answer: ans || cur?.answer || '',
+            streaming: stillStreaming,
+            topicId: recordId ?? cur?.topicId,
           });
         }
       };
@@ -1236,7 +1274,7 @@ export default function App(): React.ReactElement {
       useApp.getState().clearCrashInterrupted(path);
       void refreshState(path);
       useApp.getState().loadSessionMessages(path);
-      pushToast('已使用 omp --restore 恢复中断会话', 'info');
+      pushToast('已重新拉起会话并发送 resume 续跑中断回合（中断的子代理不会自动续跑）', 'info');
     } catch (err) {
       selfRestartKeys.current.delete(path);
       window.clearTimeout(purge);
@@ -2585,7 +2623,7 @@ export default function App(): React.ReactElement {
                 {t.sessionPath && !t.sessionPath.startsWith(TEMP_KEY_PREFIX) && (
                   <button
                     className="toast-resend"
-                    title="通过 omp --restore 恢复崩溃中断的回合"
+                    title="通过 -r + RPC resume 恢复崩溃中断的回合（中断的子代理不会自动续跑）"
                     onClick={() => {
                       void restoreCrashedSession(t.sessionPath);
                       useApp.getState().dismissToast(t.id);
@@ -3058,6 +3096,8 @@ function toUiRequest(req: RpcExtensionUIRequest & { __sessionPath?: string }): U
     selectionMarker: req.selectionMarker,
     checkedIndices: req.checkedIndices,
     markableCount: req.markableCount,
+    approval: req.approval,
+    optionDetails: req.optionDetails,
     html: req.html,
     timeout: req.timeout,
     sessionPath: req.__sessionPath,

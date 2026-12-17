@@ -375,11 +375,12 @@ export const InputBox: React.FC<{
 
   const queuedSteering = queued?.steering ?? [];
   const queuedFollowUp = queued?.followUp ?? [];
+  const liveSteeredCount = Math.max(0, queued?.liveSteered ?? 0);
   const hasQueued = queuedSteering.length > 0 || queuedFollowUp.length > 0;
 
-  const removeQueued = (kind: 'steering' | 'followUp', index: number) => {
+  const removeQueued = (kind: 'steering' | 'followUp', message: string) => {
     if (!sessionPath) return;
-    void rpc.removeQueuedMessage(sessionPath, { queue: kind, index }).catch(() => undefined);
+    void rpc.removeQueuedMessage(sessionPath, { queue: kind, message }).catch(() => undefined);
   };
 
   const cancelBtw = () => {
@@ -414,18 +415,27 @@ export const InputBox: React.FC<{
         {hasQueued && (
           <div className="queued-bar" role="region" aria-label="排队中的消息">
             <div className="queued-chips">
-              {queuedSteering.map((msg, i) => (
-                <span key={`s-${i}`} className="queued-chip steering" title={msg}>
-                  <span className="queued-chip-tag">引导</span>
-                  <span className="queued-chip-text">{msg}</span>
-                  <button
-                    type="button"
-                    className="queued-chip-remove"
-                    title="移除该排队消息"
-                    onClick={() => removeQueued('steering', i)}
-                  >×</button>
-                </span>
-              ))}
+              {queuedSteering.map((msg, i) => {
+                const isLive = i < liveSteeredCount;
+                return (
+                  <span
+                    key={`s-${i}`}
+                    className={`queued-chip steering${isLive ? ' live-steered' : ''}`}
+                    title={isLive ? `${msg}（已送入当前流式回合，无法撤销）` : msg}
+                  >
+                    <span className="queued-chip-tag">{isLive ? '引导中' : '引导'}</span>
+                    <span className="queued-chip-text">{msg}</span>
+                    {!isLive && (
+                      <button
+                        type="button"
+                        className="queued-chip-remove"
+                        title="移除该排队消息"
+                        onClick={() => removeQueued('steering', msg)}
+                      >×</button>
+                    )}
+                  </span>
+                );
+              })}
               {queuedFollowUp.map((msg, i) => (
                 <span key={`f-${i}`} className="queued-chip followup" title={msg}>
                   <span className="queued-chip-tag">排队</span>
@@ -434,7 +444,7 @@ export const InputBox: React.FC<{
                     type="button"
                     className="queued-chip-remove"
                     title="移除该排队消息"
-                    onClick={() => removeQueued('followUp', i)}
+                    onClick={() => removeQueued('followUp', msg)}
                   >×</button>
                 </span>
               ))}

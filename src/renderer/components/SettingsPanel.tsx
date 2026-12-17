@@ -108,6 +108,7 @@ const SystemConfigTab: React.FC = () => {
   const appearance = useApp((s) => s.appearance);
   const inputBehavior = useApp((s) => s.inputBehavior ?? 'guide');
   const intentTracing = useApp((s) => s.intentTracing ?? false);
+  const showIntermediateText = useApp((s) => s.showIntermediateText ?? true);
 
   const [promptDraft, setPromptDraft] = useState(systemPrompt ?? '');
   // appearance 用本地草稿，避免每次拖动滑块都触发 persist（失焦/松手时提交）
@@ -219,6 +220,39 @@ const SystemConfigTab: React.FC = () => {
           {inputBehavior === 'guide'
             ? '当前：Enter 引导（mid-run）。omp 在当前 tool 完成后立即按新方向继续，跳过剩余 tool 队列。'
             : '当前：Enter 排队。把消息追加到当前会话末尾，等当前 agent turn 跑完再处理，不打断当前 tool/t。'}
+        </p>
+      </section>
+
+      {/* ===== 中间对话显示（显示 / 折叠） ===== */}
+      <section className="settings-section">
+        <h3 className="settings-section-title">中间对话显示</h3>
+        <p className="settings-section-desc">
+          控制智能体调用工具前输出的中间文字（如阶段计划、进度说明、过渡旁白）是否直接展开显示；修改即时生效，并自动保存。
+        </p>
+        <div className="settings-toggle-row" role="tablist" aria-label="中间对话显示">
+          <button
+            role="tab"
+            aria-selected={showIntermediateText}
+            className={`settings-toggle-btn ${showIntermediateText ? 'active' : ''}`}
+            onClick={() => useApp.getState().setShowIntermediateText(true)}
+            title="只折叠思考过程与工具调用，中间输出的计划、阶段结论按时间线直接展示"
+          >
+            显示中间对话
+          </button>
+          <button
+            role="tab"
+            aria-selected={!showIntermediateText}
+            className={`settings-toggle-btn ${!showIntermediateText ? 'active' : ''}`}
+            onClick={() => useApp.getState().setShowIntermediateText(false)}
+            title="将调用工具前的中间文字一并收进「思考过程」折叠条，正文仅保留最终回复"
+          >
+            折叠中间对话
+          </button>
+        </div>
+        <p className="settings-hint" style={{ marginTop: 10 }}>
+          {showIntermediateText
+            ? '当前：显示中间对话。仅折叠思考过程与工具调用，流式输出的中间计划、阶段结论常驻展示。'
+            : '当前：折叠中间对话。调用工具前的过渡说明一并收进「思考过程」折叠条，正文仅显示最终回复。'}
         </p>
       </section>
 

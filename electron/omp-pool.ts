@@ -438,6 +438,21 @@ export class OmpProcessPool {
                   else reject(new Error('entry missing on ready'));
                 }
                 this.events.onReady(currentSessionKey());
+                // D1 修复：restore 模式以 `-r` 拉起并在 attach 后发送 RPC `{ type: 'resume' }` 续跑中断回合。
+                // 注意（C1/R4）：upstream `resume` 响应可能立即返回 success，迟到失败走 FrameRouter 透传的 error 帧；
+                // 若在 admission 前直接 reject（如 Nothing to resume），通过 notice 帧回推渲染层展示错误。
+                if (opts?.restore) {
+                  void ctx.router!.send({ type: 'resume' }, 30_000).catch((err) => {
+                    const msg = err instanceof Error ? err.message : String(err);
+                    const key = currentSessionKey();
+                    this.events.onStderr(key, `[resume-error] ${msg}`);
+                    this.events.onFrame(key, {
+                      type: 'notice',
+                      level: 'error',
+                      message: `恢复中断回合失败：${msg}`,
+                    });
+                  });
+                }
                 // temp 会话：ready 后立即记下 omp 分配的真实落盘路径（spawn 时即已定，
                 // 首条消息后开始流式写入）。之后进程若被杀/淘汰，acquire(tempKey)
                 // 凭这条记忆带 -r 续接，不会全新 spawn 裂出第二个会话。

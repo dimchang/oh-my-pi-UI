@@ -277,6 +277,36 @@ describe('buildTurnBlocks（时间线分段折叠：只折叠思考与工具，�
     expect(blocks2[0]!.streaming).toBe(true);
     expect(blocks2[1]!.streaming).toBe(false);
   });
+
+  it('showIntermediateText=false（折叠中间对话）：narration 文本一并收进折叠段，正文仅留最终回复', () => {
+    const m1 = asst('tnx', { outputTokens: 120, reasoningTokens: 40, duration: 1000 });
+    const m2 = asst('nx', { outputTokens: 60, duration: 500 });
+    const m3 = asst('tr', { outputTokens: 200, reasoningTokens: 80, duration: 1500 });
+    const blocks = buildTurnBlocks([m1, m2, m3], { showIntermediateText: false });
+
+    // 所有 thinking / narration / tool 合并进单个折叠段，仅最终回答在折叠外
+    expect(blocks.map((b) => b.kind)).toEqual(['fold', 'text']);
+    if (blocks[0]!.kind === 'fold') {
+      expect(blocks[0]!.parts.map((p) => p.kind)).toEqual(['thinking', 'text', 'tool', 'text', 'tool', 'thinking']);
+      expect(blocks[0]!.stats.steps).toBe(3);
+    }
+    if (blocks[1]!.kind === 'text') {
+      expect(blocks[1]!.parts.map((p) => p.text)).toEqual(['final answer']);
+    }
+  });
+
+  it('showIntermediateText=false：回合结束但被打断无最终回复 → 兜底提升末条含文本消息；流式中不提升', () => {
+    const interrupted = [asst('tx'), asst('nx')];
+    const finished = buildTurnBlocks(interrupted, { showIntermediateText: false });
+    expect(finished.map((b) => b.kind)).toEqual(['fold', 'text', 'fold']);
+    if (finished[1]!.kind === 'text') {
+      expect(finished[1]!.parts.map((p) => p.text)).toEqual(['narration']);
+    }
+
+    const stillRunning = [asst('tx'), { ...asst('nx'), streaming: true }];
+    const runningBlocks = buildTurnBlocks(stillRunning, { showIntermediateText: false });
+    expect(runningBlocks.map((b) => b.kind)).toEqual(['fold']);
+  });
 });
 
 describe('computeTurnStats / formatTurnSummary', () => {

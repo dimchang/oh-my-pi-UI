@@ -6,6 +6,9 @@ directories:
 files:
   - out/**
   - package.json
+extraResources:
+  - from: resources/icon.ico
+    to: icon.ico
 win:
   target:
     - target: portable

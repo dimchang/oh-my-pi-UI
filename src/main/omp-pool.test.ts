@@ -281,9 +281,12 @@ describe('OmpProcessPool spawn / 退出生命周期', () => {
     }
   });
 
-  it('OMP 19.0+：acquire 透传 restore / model / intentTracing 选项到 OmpProcess', async () => {
+  it('OMP 19.0+：acquire 透传 restore / model / intentTracing 选项到 OmpProcess，且 restore 在 ready 后发送 RPC resume', async () => {
     const { OmpProcess } = await import('../../electron/omp-process');
-    const Mock = OmpProcess as unknown as { optsLog: Array<Record<string, unknown>> };
+    const Mock = OmpProcess as unknown as {
+      optsLog: Array<Record<string, unknown>>;
+      instances: Array<{ write: ReturnType<typeof vi.fn> }>;
+    };
     const { pool } = makePool();
     const key = path.join(cwd, 'opts-forward.jsonl');
     await pool.acquire(key, cwd, 'always-ask-cached', undefined, {
@@ -292,10 +295,14 @@ describe('OmpProcessPool spawn / 退出生命周期', () => {
       intentTracing: true,
     });
     const lastOpts = Mock.optsLog[Mock.optsLog.length - 1]!;
+    const lastProc = Mock.instances[Mock.instances.length - 1]!;
     expect(lastOpts.approvalMode).toBe('always-ask-cached');
     expect(lastOpts.restore).toBe(true);
     expect(lastOpts.model).toBe('anthropic/claude-sonnet-4-5');
     expect(lastOpts.intentTracing).toBe(true);
+    // D1 修复：restore 模式 ready 后自动通过 RPC 发送 { type: 'resume' }
+    const sentTypes = lastProc.write.mock.calls.map((c) => (c[0] as { type?: string } | undefined)?.type);
+    expect(sentTypes).toContain('resume');
     pool.killAll();
   });
 });

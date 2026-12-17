@@ -27,7 +27,8 @@ export interface OmpProcessOptions {
   /** resume 指定 path 的历史会话（-r <path> 或 --restore <path>）。多进程池 acquire 历史会话时用。
    *  与 continueSession 互斥：resumeSession 优先。 */
   resumeSession?: string;
-  /** true 时配合 resumeSession 使用 `--restore <path>` 而非 `-r`（omp 18.10.3+ 崩溃后真续跑中断回合）。 */
+  /** true 时配合 resumeSession 在 ready 后发 RPC `{ type: 'resume' }` 续跑中断回合
+   *  （注意：omp 在 `--mode rpc-ui` 下禁止 CLI `--restore`，始终用 `-r` 拉起进程再走 RPC resume）。 */
   restore?: boolean;
   /** 显式指定模型（`--model <provider/id>`），用于原会话保存的模型不可恢复时切换替代模型（omp 18.6.3+）。 */
   model?: string;
@@ -139,6 +140,9 @@ function childPids(pid: number): number[] {
   }
   return pids;
 }
+
+/** omp 19.4.0+ stdin 单帧字节上限（与上游 MAX_RPC_REASSEMBLED_BYTES = 64 MiB 对齐；输入侧无分片协议，超限只能拒绝） */
+export const MAX_RPC_STDIN_BYTES = 64 * 1024 * 1024;
 
 export class OmpProcess {
   private child: ChildProcessWithoutNullStreams | null = null;
@@ -263,8 +267,9 @@ export class OmpProcess {
     const args = ['--mode', 'rpc-ui', '--approval-mode', this.opts.approvalMode ?? 'yolo'];
     if (this.opts.noSession) args.push('--no-session');
     if (this.opts.resumeSession) {
-      // omp 18.10.3+：--restore 续跑因进程崩溃中断的回合与子代理；普通恢复仍用 -r
-      args.push(this.opts.restore ? '--restore' : '-r', this.opts.resumeSession);
+      // D1 修复：omp `validateRestoreLaunch` 在 `--mode rpc-ui` 下 100% 拒绝 `--restore`；
+      // 始终用 `-r <session>` 启动，当 opts.restore=true 时由 omp-pool 在 ready 后发送 RPC `{ type: 'resume' }`。
+      args.push('-r', this.opts.resumeSession);
     } else if (this.opts.continueSession) {
       args.push('-c');
     }
@@ -425,8 +430,14 @@ export class OmpProcess {
     if (!this.child || !this.child.stdin.writable) {
       throw new Error('omp process not running');
     }
+    const line = JSON.stringify(cmd) + '\n';
+    const bytes = Buffer.byteLength(line, 'utf8');
+    if (bytes > MAX_RPC_STDIN_BYTES) {
+      const mib = (bytes / (1024 * 1024)).toFixed(1);
+      throw new Error(`RPC 请求体过大（${mib} MiB），超过 omp 64 MiB 单帧上限，请精简文本或减少内联图片后重试`);
+    }
     // 带错误回调：写入失败（管道断裂）时记入 stderr 日志而非抛出 unhandled 'error'（issue 25）
-    const ok = this.child.stdin.write(JSON.stringify(cmd) + '\n', (err) => {
+    const ok = this.child.stdin.write(line, (err) => {
       if (err) this.events.onStderr(`[stdin-write-error] ${err.message}`);
     });
     if (!ok && !this.stdinBackpressure) {

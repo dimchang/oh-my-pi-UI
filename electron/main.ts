@@ -170,6 +170,9 @@ function ensureTray(enable: boolean): void {
   if (tray) return;
   const iconPath = resolveWindowIcon();
   const img = iconPath ? nativeImage.createFromPath(iconPath) : nativeImage.createEmpty();
+  if (!iconPath || img.isEmpty()) {
+    appendDiag(`[tray] icon unavailable (iconPath=${iconPath ?? 'none'}, resourcesPath=${process.resourcesPath ?? ''})`);
+  }
   tray = new Tray(img);
   tray.setToolTip('OMP — Codex（远程服务运行中）');
   const showWin = () => {
@@ -995,7 +998,7 @@ app.whenReady().then(async () => {
       readSessionTail,
     },
     skills: {
-      listSkills,
+      listSkills: () => listSkills({ ompVersion }),
       readSkillDetail,
       setSkillEnabled,
       uninstallSkill,

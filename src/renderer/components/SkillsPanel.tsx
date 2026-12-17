@@ -331,7 +331,7 @@ export const SkillsPanel: React.FC = () => {
           <div className="skills-empty">正在读取已安装技能…</div>
         ) : filtered.length === 0 ? (
           <div className="skills-empty">
-            {installed.length === 0 ? '未发现已安装的技能（检查 ~/.agents/skills、~/.claude/skills 等目录）' : '没有匹配的技能。'}
+            {installed.length === 0 ? '未发现已安装的技能（检查 ~/.omp/agent/skills、~/.agents/skills、~/.agent/skills 等目录）' : '没有匹配的技能。'}
           </div>
         ) : (
           <div className="skill-grid">
@@ -345,7 +345,16 @@ export const SkillsPanel: React.FC = () => {
                 <div className="skill-card-name">
                   {s.name}
                   {s.manual && <span className="skill-badge-manual" title="仅在手动 /skill: 调用时触发（config.yml skills.manualSkills）">仅手动</span>}
-                  {s.providerDisabled && <span className="skill-badge-disabled" title="所属来源在 config.yml 中被禁用">源未启用</span>}
+                  {s.legacyUnloaded ? (
+                    <span
+                      className="skill-badge-disabled"
+                      title="omp 19.3+ 不再自动加载用户级 ~/.claude/skills 与 ~/.codex/skills，请迁移至 ~/.omp/agent/skills"
+                    >
+                      旧目录未加载
+                    </span>
+                  ) : s.providerDisabled ? (
+                    <span className="skill-badge-disabled" title="所属来源在 config.yml 中被禁用">源未启用</span>
+                  ) : null}
                 </div>
                 <div className="skill-card-desc">{s.description || '（无描述）'}</div>
                 <div className="skill-card-toggle">

@@ -6,14 +6,23 @@
  * - <img> 仅允许 http(s): 与 data:image/ 协议（禁止 javascript:/vbscript:/file:）；
  * - 纯 TypeScript 实现，不依赖浏览器 DOM，可在 Node / Vitest / Renderer 无差异运行。
  *
- * 协议对齐（omp 18.18.3 / 19.1.0 / 19.1.1）：
+ * 协议对齐（omp 18.18.3 / 19.1.0 / 19.1.1 / 19.4.0+）：
  * - 请求：extension_ui_request { method: 'form', html: string, timeout?: number }
- * - 响应：extension_ui_response { id, data: Record<string, string | number | string[]> } 或 { id, cancelled: true }
+ * - 响应：extension_ui_response { id, data: Record<string, string | number | boolean | string[]> } 或 { id, cancelled: true }
  * - 19.1.1 关键修复：同一 <fieldset> 内不同 name 的 radio 互不干扰，按各自 name 独立分组与提交。
+ * - 19.2.0+：放宽 required/pattern，表单允许留空提交；表格内嵌控件（decision matrix / row options）不丢失。
+ * - 19.4.0+：支持 `<booldeck>` / `<card>` 是/否/跳过三态卡片组（提交 boolean；跳过则省略该 key）。
  */
 
-export type FormFieldValue = string | number | string[];
+export type FormFieldValue = string | number | boolean | string[];
 export type FormDataRecord = Record<string, FormFieldValue>;
+
+export interface BoolCardNode {
+  name: string;
+  yesLabel: string;
+  noLabel: string;
+  children: FormNode[];
+}
 
 export interface FormOption {
   value: string;
@@ -28,6 +37,8 @@ export type FormNode =
   | { kind: 'list'; ordered: boolean; items: string[] }
   | { kind: 'pre'; text: string }
   | { kind: 'table'; headers: string[]; rows: string[][] }
+  | { kind: 'control-table'; headers: string[]; rows: FormNode[][][] }
+  | { kind: 'booldeck'; yesLabel: string; noLabel: string; cards: BoolCardNode[] }
   | { kind: 'image'; src: string; alt: string }
   | { kind: 'hr' }
   | { kind: 'fieldset'; legend?: string; children: FormNode[] }
@@ -81,8 +92,8 @@ export interface ParsedHtmlForm {
   nodes: FormNode[];
   /** 按 HTML 初始状态（checked / selected / value / textarea 正文）生成的默认提交值 */
   initialValues: FormDataRecord;
-  /** 每个字段名对应的控件类型，用于决定复选框序列化为 string[] 还是单值 */
-  fieldMeta: Record<string, { kind: 'radio' | 'checkbox' | 'select-single' | 'select-multi' | 'input' | 'textarea' | 'number'; checkboxCount?: number }>;
+  /** 每个字段名对应的控件类型，用于决定复选框序列化为 string[]、boolcard 序列化为 boolean/省略 */
+  fieldMeta: Record<string, { kind: 'radio' | 'checkbox' | 'select-single' | 'select-multi' | 'input' | 'textarea' | 'number' | 'boolcard'; checkboxCount?: number }>;
 }
 
 const VOID_TAGS = new Set(['area', 'base', 'br', 'col', 'embed', 'hr', 'img', 'input', 'link', 'meta', 'param', 'source', 'track', 'wbr']);
@@ -243,6 +254,38 @@ function hasInteractiveDescendant(nodes: RawNode[]): boolean {
   return findElements(nodes, (el) => el.tag === 'input' || el.tag === 'select' || el.tag === 'textarea').length > 0;
 }
 
+/** 收集属于当前 <table> 的直接 <tr>（穿透 thead/tbody/tfoot，但不穿透嵌套 <table>） */
+function findDirectTableRows(nodes: RawNode[], out: RawElement[] = []): RawElement[] {
+  for (const n of nodes) {
+    if (n.type !== 'element') continue;
+    if (n.tag === 'table') continue;
+    if (n.tag === 'tr') {
+      out.push(n);
+    } else {
+      findDirectTableRows(n.children, out);
+    }
+  }
+  return out;
+}
+
+/** 收集 <booldeck> 内的顶层 <card>（不穿透嵌套 <card>） */
+function findTopLevelCards(nodes: RawNode[], out: RawElement[] = []): RawElement[] {
+  for (const n of nodes) {
+    if (n.type !== 'element') continue;
+    if (n.tag === 'card') {
+      out.push(n);
+    } else if (n.tag !== 'booldeck') {
+      findTopLevelCards(n.children, out);
+    }
+  }
+  return out;
+}
+
+function normalizeSideLabel(raw: string | undefined): string | undefined {
+  const s = (raw ?? '').replace(/\s+/g, ' ').trim();
+  return s || undefined;
+}
+
 /** 解析 HTML `<form>` 为安全的声明式 FormNode 树 + 初始提交值 */
 export function parseHtmlForm(html: string): ParsedHtmlForm {
   const rawTree = parseRawTree(html || '');
@@ -354,7 +397,7 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
     };
   };
 
-  const convertNodes = (nodes: RawNode[]): FormNode[] => {
+  const convertNodes = (nodes: RawNode[], inCard = false): FormNode[] => {
     const out: FormNode[] = [];
     let inlineTextBuf: string[] = [];
 
@@ -373,14 +416,43 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
 
       const tag = n.tag;
 
+      if (tag === 'booldeck') {
+        flushInlineText();
+        if (inCard) continue;
+        const deckYes = normalizeSideLabel(n.attrs.yes) ?? 'Yes';
+        const deckNo = normalizeSideLabel(n.attrs.no) ?? 'No';
+        const cardEls = findTopLevelCards(n.children);
+        const cards: BoolCardNode[] = cardEls.map((cardEl) => ({
+          name: (cardEl.attrs.name ?? '').trim(),
+          yesLabel: normalizeSideLabel(cardEl.attrs.yes) ?? deckYes,
+          noLabel: normalizeSideLabel(cardEl.attrs.no) ?? deckNo,
+          children: convertNodes(cardEl.children, true),
+        }));
+        if (cards.length > 0) {
+          out.push({ kind: 'booldeck', yesLabel: deckYes, noLabel: deckNo, cards });
+        }
+        continue;
+      }
+
+      if (tag === 'card') {
+        if (inCard) continue;
+        flushInlineText();
+        out.push(...convertNodes(n.children, inCard));
+        continue;
+      }
+
       if (tag === 'form' || tag === 'div' || tag === 'section' || tag === 'main' || tag === 'article' || tag === 'header' || tag === 'footer' || tag === 'aside' || tag === 'details') {
         flushInlineText();
-        out.push(...convertNodes(n.children));
+        out.push(...convertNodes(n.children, inCard));
         continue;
       }
 
       if (tag === 'fieldset') {
         flushInlineText();
+        if (inCard) {
+          out.push(...convertNodes(n.children, true));
+          continue;
+        }
         let legend: string | undefined;
         const rest: RawNode[] = [];
         for (const ch of n.children) {
@@ -391,7 +463,7 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
             rest.push(ch);
           }
         }
-        const children = convertNodes(rest);
+        const children = convertNodes(rest, inCard);
         if (legend || children.length > 0) {
           out.push({ kind: 'fieldset', legend, children });
         }
@@ -407,8 +479,8 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
 
       if (tag === 'p' || tag === 'summary' || tag === 'blockquote') {
         flushInlineText();
-        if (hasInteractiveDescendant(n.children)) {
-          out.push(...convertNodes(n.children));
+        if (!inCard && hasInteractiveDescendant(n.children)) {
+          out.push(...convertNodes(n.children, inCard));
         } else {
           const text = collectText(n.children);
           if (text) out.push({ kind: 'paragraph', text });
@@ -418,8 +490,8 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
 
       if (tag === 'ul' || tag === 'ol') {
         flushInlineText();
-        if (hasInteractiveDescendant(n.children)) {
-          out.push(...convertNodes(n.children));
+        if (!inCard && hasInteractiveDescendant(n.children)) {
+          out.push(...convertNodes(n.children, inCard));
         } else {
           const items = findElements(n.children, (c) => c.tag === 'li')
             .map((li) => collectText(li.children))
@@ -431,8 +503,8 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
 
       if (tag === 'li') {
         flushInlineText();
-        if (hasInteractiveDescendant(n.children)) {
-          out.push(...convertNodes(n.children));
+        if (!inCard && hasInteractiveDescendant(n.children)) {
+          out.push(...convertNodes(n.children, inCard));
         } else {
           const text = collectText(n.children);
           if (text) out.push({ kind: 'paragraph', text: `• ${text}` });
@@ -449,20 +521,59 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
 
       if (tag === 'table') {
         flushInlineText();
-        const trs = findElements(n.children, (c) => c.tag === 'tr');
-        const headers: string[] = [];
-        const rows: string[][] = [];
-        for (const tr of trs) {
-          const ths = tr.children.filter((c): c is RawElement => c.type === 'element' && c.tag === 'th');
-          const tds = tr.children.filter((c): c is RawElement => c.type === 'element' && c.tag === 'td');
-          if (ths.length > 0 && headers.length === 0) {
-            headers.push(...ths.map((c) => collectText(c.children)));
-          } else if (tds.length > 0 || ths.length > 0) {
-            rows.push([...ths, ...tds].map((c) => collectText(c.children)));
+        const trs = findDirectTableRows(n.children);
+        const hasControls = !inCard && hasInteractiveDescendant(n.children);
+        if (!hasControls) {
+          const headers: string[] = [];
+          const rows: string[][] = [];
+          for (const tr of trs) {
+            const cells = tr.children.filter((c): c is RawElement => c.type === 'element' && (c.tag === 'th' || c.tag === 'td'));
+            if (cells.length === 0) continue;
+            if (cells.every((c) => c.tag === 'th') && headers.length === 0) {
+              headers.push(...cells.map((c) => collectText(c.children)));
+            } else {
+              rows.push(cells.map((c) => collectText(c.children)));
+            }
           }
+          if (headers.length > 0 || rows.length > 0) {
+            out.push({ kind: 'table', headers, rows });
+          }
+          continue;
         }
-        if (headers.length > 0 || rows.length > 0) {
-          out.push({ kind: 'table', headers, rows });
+        // 含内嵌控件的表格（决策矩阵 / 行选项表）：保留所有控件并按列头/单元格文本补全无标签控件的展示标签
+        const headers: string[] = [];
+        const controlRows: FormNode[][][] = [];
+        for (const tr of trs) {
+          const cells = tr.children.filter((c): c is RawElement => c.type === 'element' && (c.tag === 'th' || c.tag === 'td'));
+          if (cells.length === 0) continue;
+          if (cells.every((c) => c.tag === 'th') && !hasInteractiveDescendant(tr.children) && headers.length === 0) {
+            headers.push(...cells.map((c) => collectText(c.children)));
+            continue;
+          }
+          const parsedRow: FormNode[][] = cells.map((cell, colIdx) => {
+            if (!hasInteractiveDescendant(cell.children)) {
+              const txt = collectText(cell.children);
+              return txt ? [{ kind: 'paragraph', text: txt }] : [];
+            }
+            const cellNodes = convertNodes(cell.children, false);
+            const colHeader = headers[colIdx];
+            if (!colHeader) return cellNodes;
+            // 当单元格内的单选/复选/输入控件自身无文字标签时，借用列头作为展示/辅助标签
+            const cellPlain = collectText(cell.children);
+            return cellNodes.map((cn) => {
+              if ((cn.kind === 'radio' || cn.kind === 'checkbox') && !cellPlain && cn.label === cn.value) {
+                return { ...cn, label: colHeader };
+              }
+              if ((cn.kind === 'input' || cn.kind === 'select' || cn.kind === 'textarea') && !cn.label && !cellPlain) {
+                return { ...cn, label: colHeader };
+              }
+              return cn;
+            });
+          });
+          controlRows.push(parsedRow);
+        }
+        if (headers.length > 0 || controlRows.length > 0) {
+          out.push({ kind: 'control-table', headers, rows: controlRows });
         }
         continue;
       }
@@ -486,7 +597,7 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
 
       if (tag === 'label') {
         flushInlineText();
-        const controls = findElements(n.children, (c) => c.tag === 'input' || c.tag === 'select' || c.tag === 'textarea');
+        const controls = inCard ? [] : findElements(n.children, (c) => c.tag === 'input' || c.tag === 'select' || c.tag === 'textarea');
         const labelText = collectText(n.children);
         if (controls.length > 0) {
           for (const ctrl of controls) {
@@ -511,6 +622,7 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
 
       if (tag === 'input') {
         flushInlineText();
+        if (inCard) continue;
         const node = convertInput(n);
         if (node) out.push(node);
         continue;
@@ -518,12 +630,14 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
 
       if (tag === 'select') {
         flushInlineText();
+        if (inCard) continue;
         out.push(convertSelect(n));
         continue;
       }
 
       if (tag === 'textarea') {
         flushInlineText();
+        if (inCard) continue;
         out.push(convertTextarea(n));
         continue;
       }
@@ -534,9 +648,9 @@ export function parseHtmlForm(html: string): ParsedHtmlForm {
       }
 
       // 其余行内元素（span / strong / em / code / a / small 等）
-      if (hasInteractiveDescendant(n.children)) {
+      if (!inCard && hasInteractiveDescendant(n.children)) {
         flushInlineText();
-        out.push(...convertNodes(n.children));
+        out.push(...convertNodes(n.children, inCard));
       } else {
         const txt = collectText(n.children);
         if (txt) inlineTextBuf.push(txt);
@@ -563,6 +677,18 @@ function extractInitialFormState(nodes: FormNode[]): {
     for (const node of list) {
       if (node.kind === 'fieldset') {
         walk(node.children);
+        continue;
+      }
+      if (node.kind === 'control-table') {
+        for (const row of node.rows) {
+          for (const cell of row) walk(cell);
+        }
+        continue;
+      }
+      if (node.kind === 'booldeck') {
+        for (const card of node.cards) {
+          if (card.name) fieldMeta[card.name] = { kind: 'boolcard' };
+        }
         continue;
       }
       if (node.kind === 'radio') {
@@ -612,14 +738,22 @@ function extractInitialFormState(nodes: FormNode[]): {
   return { initialValues, fieldMeta };
 }
 
-/** 序列化提交负载：确保数字类型正确转换、空数组/未选字段符合 OMP `ask` 表单契约 */
+/** 序列化提交负载：确保数字类型正确转换、booldeck 仅提交 boolean（跳过省略 key）、空数组符合 OMP `ask` 表单契约 */
 export function serializeFormData(
   values: FormDataRecord,
   fieldMeta: ParsedHtmlForm['fieldMeta'],
 ): FormDataRecord {
   const out: FormDataRecord = {};
   for (const [name, val] of Object.entries(values)) {
+    if (val === undefined) continue;
     const meta = fieldMeta[name];
+    if (meta?.kind === 'boolcard') {
+      if (typeof val === 'boolean') {
+        out[name] = val;
+      }
+      // 未作答（跳过）或非 boolean 一律省略 key，满足 omp 19.4.0+ rpc-mode 契约
+      continue;
+    }
     if (meta?.kind === 'number') {
       if (typeof val === 'number' && Number.isFinite(val)) {
         out[name] = val;
