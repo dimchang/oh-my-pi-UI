@@ -48,15 +48,7 @@ export const ModelPicker: React.FC = () => {
       setFetchError(true);
     }, MODELS_FETCH_TIMEOUT_MS);
 
-    // 会话可能只是浏览（未拉起进程）：先按需拉起再拉模型列表
-    void useApp.getState().ensureOnline(sp).then((ok) => {
-      if (!ok) {
-        clearTimeout(timer);
-        if (stale()) return;
-        setLoading(false);
-        setFetchError(true);
-        return;
-      }
+    const runFetch = () => {
       void fetchAvailableModels(sp, { cacheOnly }).then((res) => {
         clearTimeout(timer);
         if (stale()) return;
@@ -71,6 +63,24 @@ export const ModelPicker: React.FC = () => {
         setLoading(false);
         setFetchError(true);
       });
+    };
+
+    // 预热（cacheOnly）只读本地缓存 + models.yml，不走 omp RPC，绝不触发 ensureOnline 急切拉起进程
+    if (cacheOnly) {
+      runFetch();
+      return;
+    }
+
+    // 会话可能只是浏览（未拉起进程）：用户主动打开模型下拉时再按需拉起
+    void useApp.getState().ensureOnline(sp).then((ok) => {
+      if (!ok) {
+        clearTimeout(timer);
+        if (stale()) return;
+        setLoading(false);
+        setFetchError(true);
+        return;
+      }
+      runFetch();
     });
   }, []);
 

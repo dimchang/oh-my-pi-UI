@@ -1653,4 +1653,53 @@ describe('远程/外部 user 消息回显实时显示与去重', () => {
     expect(second.toClear).toEqual(['u1']);
     expect([...second.nextObserved]).toEqual(['u2']);
   });
+
+  it('Windows 大小写/分隔符差异的帧与状态写入对齐到当前会话槽位，且不产生 workspaces.json 重复键', () => {
+    const upper = 'C:\\Users\\Admin\\.omp\\agent\\sessions\\--D--code-OMP-UI--\\s1.jsonl';
+    const lower = 'c:/Users/Admin/.omp/agent/sessions/--d--code-OMP-UI--/s1.jsonl';
+    useApp.setState({
+      currentSessionPath: upper,
+      sessions: [{ path: upper, id: 's1', cwd: 'D:\\code\\OMP-UI', title: 'Test', mtime: 1 }],
+      sessionsMap: {
+        [upper]: [{ id: 'hist-1', role: 'user', parts: [{ kind: 'text', text: '历史消息' }] }],
+      },
+      messages: [{ id: 'hist-1', role: 'user', parts: [{ kind: 'text', text: '历史消息' }] }],
+      procStateMap: {},
+      sessionNames: {},
+      lastModelMap: {},
+    });
+
+    // 池子推来小写变体路径的帧：必须合并进 upper 槽位，绝不能另起新槽位冲掉历史消息
+    useApp.getState().applyAgentEvent({ type: 'agent_start', __sessionPath: lower });
+    useApp.getState().applyAgentEvent({
+      type: 'message_start',
+      __sessionPath: lower,
+      message: { role: 'assistant', content: [{ type: 'text', text: '新回复' }] },
+    });
+
+    const st = useApp.getState();
+    expect(Object.keys(st.sessionsMap)).toEqual([upper]);
+    expect(st.sessionsMap[upper]).toHaveLength(2);
+    expect(st.messages).toHaveLength(2);
+    expect(st.procStateMap[upper]?.isStreaming).toBe(true);
+    expect(st.procStateMap[lower]).toBeUndefined();
+
+    // setWorkspacesFile 清洗已有的大小写重复键，renameSession / seedSessionModel 不再长出双份记录
+    useApp.getState().setWorkspacesFile({
+      version: 1,
+      workspaces: [],
+      currentId: null,
+      sessionNames: { [lower]: '旧名', [upper]: '新名' },
+      lastModelMap: { [lower]: { provider: 'p', id: 'm1' }, [upper]: { provider: 'p', id: 'm2' } },
+    });
+    const st2 = useApp.getState();
+    expect(Object.keys(st2.sessionNames)).toEqual([upper]);
+    expect(st2.sessionNames[upper]).toBe('新名');
+    expect(Object.keys(st2.lastModelMap)).toEqual([upper]);
+    expect(st2.lastModelMap[upper]?.id).toBe('m2');
+
+    useApp.getState().renameSession(lower, '改名后');
+    expect(Object.keys(useApp.getState().sessionNames)).toEqual([upper]);
+    expect(useApp.getState().sessionNames[upper]).toBe('改名后');
+  });
 });

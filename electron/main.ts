@@ -27,6 +27,7 @@ if (!app.isPackaged) {
 }
 
 import { OmpProcessPool } from './omp-pool';
+import { normalizeSessionKey } from '../src/shared/omp-paths';
 import { listSessions, deleteSession, readSessionMessages, readUserEntries, readSessionTail } from '../src/main/session-store';
 import { readModelsConfig, writeProvider, deleteProvider, getAgentDir } from './omp-config';
 import { listSkills, readSkillDetail, setSkillEnabled, uninstallSkill } from './omp-skills';
@@ -1114,8 +1115,13 @@ app.whenReady().then(async () => {
       feishuBridge?.handleProcessExit(sessionPath);
       agentMcpBridge?.handleProcessExit(sessionPath, null);
     },
+    onForked: (parentPath, newPath) => {
+      backendService?.handlePoolSessionForked(parentPath, newPath);
+      wecomBridge?.core.rebindSession(parentPath, newPath);
+      feishuBridge?.core.rebindSession(parentPath, newPath);
+    },
     onStderr: (sessionPath, line) => backendService?.emitEvent(IPC.OmpStderr, { sessionPath, line }, 'all'),
-    onLog: (line) => { /* pool 内部日志（如 LRU 淘汰），静默 */ },
+    onLog: (line) => appendDiag(line),
   });
 
   // 消息桥（企微 + 飞书）：主进程常驻（渲染层最小化/关闭都不影响），帧流经 pool onFrame 喂入。
@@ -1328,10 +1334,11 @@ function hookWrapperName(hookPath: string): string {
   return `${sanitized.slice(-120)}-${Math.abs(h).toString(36)}.ts`;
 }
 
-/** 每个 session 独立的 hook 缓存子目录（以 session 路径的 sha1 命名），
- *  使并发 acquire 时各 session 只清理自己的目录，杜绝误删他人刚写入的 wrapper（issue 3）。 */
+/** 每个 session 独立的 hook 缓存子目录（以规范化 session 路径的 sha1 命名），
+ *  使并发 acquire 时各 session 只清理自己的目录，杜绝误删他人刚写入的 wrapper（issue 3），
+ *  同时在 Windows 下保证 `--d--` 与 `--D--` 映射到同一缓存目录而不误判 hooks 变更。 */
 function sessionHookCacheDir(sessionPath: string): string {
-  const h = createHash('sha1').update(sessionPath).digest('hex');
+  const h = createHash('sha1').update(normalizeSessionKey(sessionPath)).digest('hex');
   return path.join(app.getPath('userData'), 'hook-cache', h);
 }
 

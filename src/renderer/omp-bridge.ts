@@ -10,7 +10,7 @@
  * 与 createOmpNativeClient（WebMessageListener 异步 reqId 协议）。
  */
 
-import { IPC, type OmpApi, type PickedFile, type PastedImageResult, type WorkspacesFile, type CustomCssConfig } from '../shared/ipc-channels';
+import { IPC, type OmpApi, type PickedFile, type PastedImageResult, type WorkspacesFile, type CustomCssConfig, type SessionForkedPayload } from '../shared/ipc-channels';
 import type {
   OmpNativePush,
   OmpNativeRequest,
@@ -680,7 +680,8 @@ export function ensureOmpBridge(): void {
     onExit: (cb) => subscribeChannel<{ sessionPath: string; code: number | null }>(IPC.OmpExit, cb),
     onStderr: (cb) => subscribeChannel<{ sessionPath: string; line: string }>(IPC.OmpStderr, cb),
     onNotFound: (cb) => subscribeChannel<string>(IPC.OmpNotFound, cb),
-    notifyReady: () => invokeChannel(IPC.RendererReady, []),
+    onSessionForked: (cb) => subscribeChannel<SessionForkedPayload>(IPC.OmpSessionForked, cb),
+    notifyReady: () => invokeChannel<{ onlinePaths?: string[] }>(IPC.RendererReady, []),
 
     getWecomStatus: () => invokeChannel(IPC.WecomGet, []),
     saveWecomConfig: (cfg) => invokeChannel(IPC.WecomSave, [cfg]),

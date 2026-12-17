@@ -12,7 +12,7 @@ import type { SessionSummary } from '../shared/ipc-channels';
 import type { SessionHeader, AgentMessage, ReplayMessage } from '../shared/rpc-types';
 // §4.2：omp 18.1.3 起会话根由 getSessionsDir() 决定（OMP_HOME 生效），GUI 扫盘必须用同一套解析，
 // 不能硬编码 ~/.omp/agent/sessions——否则设置了 OMP_HOME 的机器侧栏扫不到会话。
-import { ompAgentDir } from '../shared/omp-paths';
+import { ompAgentDir, realpathNative } from '../shared/omp-paths';
 
 function sessionsRoot(): string {
   return path.join(ompAgentDir(), 'sessions');
@@ -115,12 +115,14 @@ async function parallelLimit<T>(tasks: Array<() => Promise<T>>, limit: number): 
 }
 
 export async function listSessions(cwdFilter?: string): Promise<SessionSummary[]> {
-  const root = sessionsRoot();
+  const rawRoot = sessionsRoot();
   try {
-    await fs.promises.access(root);
+    await fs.promises.access(rawRoot);
   } catch {
     return [];
   }
+  // 规范化 sessions 根路径为磁盘真实大小写（Windows 下避免 C:\ vs c:\ 漂移）
+  const root = await realpathNative(rawRoot).catch(() => path.normalize(rawRoot));
 
   // 收集所有待扫描的 .jsonl 文件路径
   let dirs: fs.Dirent[];

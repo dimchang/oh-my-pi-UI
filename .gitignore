@@ -48,6 +48,7 @@ probe-*.mjs
 .vitest_out.txt
 .vitest_sum.txt
 
+
 # ===== Local sync helper (hardcodes /d/code/OMP-github path; not for public repo) =====
 /sync-to-github.ps1
 scripts/sync-core.ps1
@@ -90,6 +91,7 @@ gemini-balancer-fix.txt
 
 # omp upgrade impact analysis (one-off working doc, not project source)
 OMP_UPGRADE_18.3.2.MD
+update_*.md
 
 # ===== Local electron-builder output (hundreds of MB, never commit) =====
 build-out/

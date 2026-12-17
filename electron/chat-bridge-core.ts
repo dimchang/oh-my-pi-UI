@@ -18,6 +18,7 @@ import { app } from 'electron';
 import type { OmpProcessPool } from './omp-pool';
 import type { ApprovalMode, WecomBinding, WecomBridgeStatus } from '../src/shared/ipc-channels';
 import { isToolMountNotice } from '../src/shared/notice-filter';
+import { sessionKeysEqual } from '../src/shared/omp-paths';
 
 /** 流式刷新节流间隔 */
 export const STREAM_FLUSH_MS = 1_000;
@@ -274,7 +275,7 @@ export class ChatBridgeCore {
 
     // 回合属于别的会话（/bind 换绑后）不能当「进行中」：否则 steer 投给新会话、帧却按旧会话匹配，输出全丢
     const existingTurn = this.active.get(msg.chatKey);
-    const turn = existingTurn && existingTurn.sessionPath === sessionPath ? existingTurn : undefined;
+    const turn = existingTurn && sessionKeysEqual(existingTurn.sessionPath, sessionPath) ? existingTurn : undefined;
     try {
       const cmd = turn
         ? (this.cfg.injectMode === 'followUp'
@@ -508,17 +509,17 @@ export class ChatBridgeCore {
     }
   }
 
-  /** tempKey 落盘后，绑定表里的 tempKey 换成真实 path。 */
+  /** tempKey 落盘或 -r 分叉后，绑定表里的旧 key 换成新 path。 */
   rebindSession(oldKey: string, realPath: string): void {
     let changed = false;
     for (const b of this.cfg.bindings) {
-      if (b.sessionPath === oldKey) {
+      if (sessionKeysEqual(b.sessionPath, oldKey)) {
         b.sessionPath = realPath;
         changed = true;
       }
     }
     for (const t of this.active.values()) {
-      if (t.sessionPath === oldKey) t.sessionPath = realPath;
+      if (sessionKeysEqual(t.sessionPath, oldKey)) t.sessionPath = realPath;
     }
     if (changed) {
       void this.saveConfig(this.cfg).catch(() => undefined);
@@ -537,7 +538,7 @@ export class ChatBridgeCore {
 
   private findTurn(sessionPath: string): ActiveTurn | undefined {
     for (const t of this.active.values()) {
-      if (t.sessionPath === sessionPath) return t;
+      if (sessionKeysEqual(t.sessionPath, sessionPath)) return t;
     }
     return undefined;
   }

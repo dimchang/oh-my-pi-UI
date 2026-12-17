@@ -16,6 +16,7 @@ import { randomUUID } from 'crypto';
 import { IPC } from '../src/shared/ipc-channels';
 import type {
   AcquireOptions,
+  AcquireResult,
   ApprovalMode,
   AutomationRun,
   AutomationsFile,
@@ -52,9 +53,15 @@ import type {
   WorkspacesConflictPayload,
 } from '../src/shared/remote-types';
 import { sanitizeModelsConfigForRemote } from './omp-config';
+import {
+  isTempSessionKey,
+  normalizeSessionKey,
+  sessionKeysEqual,
+  canonicalizeSessionPath,
+} from '../src/shared/omp-paths';
 
 export interface PoolLike {
-  get(sessionPath: string): { hooks?: string[]; cwd?: string } | undefined;
+  get(sessionPath: string): { sessionPath?: string; hooks?: string[]; cwd?: string } | undefined;
   onlinePaths(): string[];
   pin(sessionPath: string, requestId: string): void;
   unpin(sessionPath: string, requestId: string): void;
@@ -66,7 +73,7 @@ export interface PoolLike {
     approvalMode: ApprovalMode,
     hooks?: string[],
     opts?: AcquireOptions & { intentTracing?: boolean },
-  ): Promise<unknown>;
+  ): Promise<{ sessionPath?: string; forkedFrom?: string } | void | unknown>;
   acquireNew(
     tempKey: string,
     cwd: string,
@@ -384,20 +391,40 @@ export class OmpBackendService {
 
   handlePoolSessionExit(sessionPath: string): void {
     for (const [id, entry] of this.pendingUiRequests) {
-      if (entry.sessionPath === sessionPath) {
+      if (sessionKeysEqual(entry.sessionPath, sessionPath)) {
         this.pendingUiRequests.delete(id);
-        this.deps.getPool()?.unpin(sessionPath, id);
-        this.emitEvent(IPC.RemoteUiResolved, { id, sessionPath }, 'all');
+        this.deps.getPool()?.unpin(entry.sessionPath, id);
+        this.emitEvent(IPC.RemoteUiResolved, { id, sessionPath: entry.sessionPath }, 'all');
+      }
+    }
+    const normExit = normalizeSessionKey(sessionPath);
+    for (const [aliasKey, target] of this.keyAliases) {
+      if (normalizeSessionKey(target) === normExit) {
+        this.keyAliases.delete(aliasKey);
       }
     }
   }
 
+  handlePoolSessionForked(parentPath: string, newPath: string): void {
+    if (!parentPath || !newPath || sessionKeysEqual(parentPath, newPath)) return;
+    this.keyAliases.set(normalizeSessionKey(parentPath), newPath);
+    for (const entry of this.pendingUiRequests.values()) {
+      if (sessionKeysEqual(entry.sessionPath, parentPath)) {
+        entry.sessionPath = newPath;
+        if (entry.frame && typeof entry.frame === 'object') {
+          (entry.frame as { __sessionPath?: string }).__sessionPath = newPath;
+        }
+      }
+    }
+    this.emitEvent(IPC.OmpSessionForked, { parentPath, newPath }, 'all');
+  }
+
   renameKey(oldKey: string, newKey: string): void {
     this.deps.getPool()?.renameKey(oldKey, newKey);
-    if (oldKey && newKey && oldKey !== newKey) {
-      this.keyAliases.set(oldKey, newKey);
+    if (oldKey && newKey && !sessionKeysEqual(oldKey, newKey)) {
+      this.keyAliases.set(normalizeSessionKey(oldKey), newKey);
       for (const entry of this.pendingUiRequests.values()) {
-        if (entry.sessionPath === oldKey) {
+        if (sessionKeysEqual(entry.sessionPath, oldKey)) {
           entry.sessionPath = newKey;
           if (entry.frame && typeof entry.frame === 'object') {
             (entry.frame as { __sessionPath?: string }).__sessionPath = newKey;
@@ -410,9 +437,13 @@ export class OmpBackendService {
   private resolveSessionAlias(sp: string): string {
     let cur = sp;
     const seen = new Set<string>();
-    while (this.keyAliases.has(cur) && !seen.has(cur)) {
-      seen.add(cur);
-      cur = this.keyAliases.get(cur)!;
+    while (true) {
+      const norm = normalizeSessionKey(cur);
+      if (seen.has(norm)) break;
+      const next = this.keyAliases.get(norm);
+      if (!next) break;
+      seen.add(norm);
+      cur = next;
     }
     return cur;
   }
@@ -459,10 +490,10 @@ export class OmpBackendService {
         return { type: 'response', command: 'extension_ui_response', success: true, alreadyResolved: true };
       }
 
-      // 若调用方传入了 sessionPath，校验是否匹配记录中的 sessionPath（允许迁移前的 tempKey 别名）
+      // 若调用方传入了 sessionPath，校验是否匹配记录中的 sessionPath（允许迁移前的 tempKey / fork 别名与 Windows 大小写差异）
       if (sessionPath) {
         const callerResolved = this.resolveSessionAlias(sessionPath);
-        if (callerResolved !== entry.sessionPath && sessionPath !== entry.sessionPath) {
+        if (!sessionKeysEqual(callerResolved, entry.sessionPath) && !sessionKeysEqual(sessionPath, entry.sessionPath)) {
           throw new Error(`UI 请求 ${uiId} 不属于会话 ${sessionPath}`);
         }
       }
@@ -494,6 +525,13 @@ export class OmpBackendService {
 
     try {
       const res = await pool.send(sessionPath, cmd, timeoutMs);
+      // 统一将 get_state.sessionFile 规范为磁盘真实大小写，杜绝 Windows 下 --d-- vs --D-- 向各端与 workspaces.json 扩散
+      if (cmd.type === 'get_state' && res.success && res.data && typeof res.data === 'object') {
+        const dataObj = res.data as { sessionFile?: unknown };
+        if (typeof dataObj.sessionFile === 'string' && dataObj.sessionFile && !isTempSessionKey(dataObj.sessionFile)) {
+          dataObj.sessionFile = await canonicalizeSessionPath(dataObj.sessionFile);
+        }
+      }
       if (
         opts?.isRemote &&
         res.success &&
@@ -503,11 +541,12 @@ export class OmpBackendService {
           ? (cmd as { message: string }).message
           : '';
         if (message) {
+          const liveEntry = pool.get(sessionPath);
           this.emitEvent(
             IPC.RemotePromptSent,
             {
-              sessionPath,
-              cwd: pool.get(sessionPath)?.cwd ?? '',
+              sessionPath: liveEntry?.sessionPath ?? sessionPath,
+              cwd: liveEntry?.cwd ?? '',
               message,
               mode: cmd.type,
             },
@@ -526,19 +565,33 @@ export class OmpBackendService {
     cwd: string,
     approvalMode?: ApprovalMode,
     opts?: AcquireOptions,
-  ): Promise<void> {
+  ): Promise<AcquireResult> {
     const pool = this.deps.getPool();
     if (!pool) throw new Error('pool not initialized');
+    this.keyAliases.delete(normalizeSessionKey(sessionPath));
     const wf = await this.loadWorkspacesFile();
     const liveHooks = pool.get(sessionPath)?.hooks;
-    const liveDir = liveHooks?.find((a) => a.startsWith('--hook='))
-      ? path.dirname(liveHooks.find((a) => a.startsWith('--hook='))!.slice('--hook='.length))
-      : undefined;
+    const hookCacheRoot = path.join(this.deps.userDataDir, 'hook-cache');
+    const normCacheRoot = normalizeSessionKey(hookCacheRoot);
+    let liveDir: string | undefined;
+    for (const h of liveHooks ?? []) {
+      const dir = path.dirname(h);
+      const normDir = normalizeSessionKey(dir);
+      const normParent = normalizeSessionKey(path.dirname(dir));
+      if (normDir === normCacheRoot || normParent === normCacheRoot) {
+        liveDir = dir;
+        break;
+      }
+    }
     const hooks = await this.deps.resolveHookArgs(wf.hooks, sessionPath, liveDir);
-    await pool.acquire(sessionPath, cwd, approvalMode ?? 'yolo', hooks, {
+    const entry = (await pool.acquire(sessionPath, cwd, approvalMode ?? 'yolo', hooks, {
       ...opts,
       intentTracing: wf.intentTracing,
-    });
+    })) as { sessionPath?: string; forkedFrom?: string } | undefined;
+    const effectivePath = entry?.sessionPath || sessionPath;
+    return entry?.forkedFrom
+      ? { sessionPath: effectivePath, forkedFrom: entry.forkedFrom }
+      : { sessionPath: effectivePath };
   }
 
   async newSessionForCwd(
@@ -1079,8 +1132,10 @@ export class OmpBackendService {
         return this.deps.getOmpInfo();
       case IPC.ListFiles:
         return this.listFiles(String(args[0] ?? ''));
-      case IPC.RendererReady:
-        return;
+      case IPC.RendererReady: {
+        const pool = this.deps.getPool();
+        return { onlinePaths: pool ? pool.onlinePaths() : [] };
+      }
       case IPC.SkillsList:
         return this.deps.skills.listSkills();
       case IPC.SkillsDetail:

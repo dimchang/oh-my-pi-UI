@@ -10,6 +10,7 @@
  * 与 src/main/session-store.ts 共同引用（src/main 不允许反向 import electron/）。
  */
 
+import * as fs from 'fs';
 import * as os from 'os';
 import * as path from 'path';
 
@@ -56,4 +57,70 @@ export function expandHomeDir(p: string, homeDir?: string): string {
     return path.join(home, trimmed.slice(2));
   }
   return trimmed;
+}
+
+/** 尚未落盘的临时会话 key：渲染层新建（__new_）与企微/飞书桥自动建会话（__wecom_/__feishu_）。 */
+export function isTempSessionKey(key: string): boolean {
+  return /^__(new|wecom|feishu)_/.test(key);
+}
+
+/** 跨平台会话 key 归一化（用于 Map/Set 索引与等值比较）：
+ *  - 临时 key（__new_/__wecom_/__feishu_）原样保留；
+ *  - Windows 文件路径统一 path.normalize + 小写（与渲染层 pathsEqual / cwdKey 语义一致）；
+ *  - POSIX 仅做 path.normalize（保留大小写敏感）。 */
+export function normalizeSessionKey(p: string): string {
+  if (!p || isTempSessionKey(p)) return p;
+  const n = path.normalize(p);
+  return process.platform === 'win32' ? n.toLowerCase() : n;
+}
+
+/** 判断两个会话路径/key 是否指向同一会话。 */
+export function sessionKeysEqual(a: string, b: string): boolean {
+  if (!a || !b) return a === b;
+  return normalizeSessionKey(a) === normalizeSessionKey(b);
+}
+
+/** Promise 包装的 fs.realpath.native：Windows 下调用系统 GetFinalPathNameByHandleW 返回真实磁盘大小写
+ *  （注意 Node.js 仅在 fs.realpath.native / fs.realpathSync.native 提供 native，fs.promises.realpath 不带 .native）。 */
+export function realpathNative(p: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    fs.realpath.native(p, (err, resolved) => {
+      if (err) reject(err);
+      else resolve(resolved);
+    });
+  });
+}
+
+/** 将会话文件路径规范化为磁盘真实大小写（Windows 下消除 --d-- 与 --D-- 大小写漂移）。
+ *  - 临时 key 原样返回；
+ *  - 文件已存在 → realpathNative 返回系统真实大小写；
+ *  - 文件尚未落盘（新建会话首次 prompt 前）→ 规范化已存在的父目录（或祖父目录）并拼接文件名；
+ *  - 兜底返回 path.normalize(p)。 */
+export async function canonicalizeSessionPath(p: string): Promise<string> {
+  if (!p || isTempSessionKey(p)) return p;
+  const normalized = path.normalize(p);
+  try {
+    return await realpathNative(normalized);
+  } catch {
+    const dir = path.dirname(normalized);
+    const base = path.basename(normalized);
+    if (dir && dir !== normalized) {
+      try {
+        const realDir = await realpathNative(dir);
+        return path.join(realDir, base);
+      } catch {
+        const grand = path.dirname(dir);
+        const dirBase = path.basename(dir);
+        if (grand && grand !== dir) {
+          try {
+            const realGrand = await realpathNative(grand);
+            return path.join(realGrand, dirBase, base);
+          } catch {
+            /* noop */
+          }
+        }
+      }
+    }
+    return normalized;
+  }
 }

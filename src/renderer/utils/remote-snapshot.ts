@@ -1,4 +1,4 @@
-import { useApp } from '../store';
+import { useApp, findByNormalizedKey } from '../store';
 import { cwdKey, pathsEqual } from './path-key';
 import type { RemoteStateSnapshot } from '../../shared/remote-types';
 
@@ -14,7 +14,7 @@ export function applySnapshotOnlinePaths(
   const st = useApp.getState();
 
   for (const p of onlinePaths) {
-    if (st.procStateMap[p]?.status !== 'online') {
+    if (findByNormalizedKey(st.procStateMap, p)?.status !== 'online') {
       st.setProcState(p, { status: 'online' });
     }
   }

@@ -21,6 +21,8 @@ vi.mock('../../electron/omp-process', () => {
     static optsLog: Array<Record<string, unknown>> = [];
     /** false 时 start() 不自动 ready（模拟 omp 启动慢 / 卡在 ready 之前） */
     static autoReady = true;
+    /** 可选：模拟 omp 对特定 RPC 命令自动回帧（如测试 -r 启动后 get_state 返回分叉后的 sessionFile） */
+    static autoReply: ((proc: MockOmpProcess, cmd: Record<string, unknown>) => void) | null = null;
     events: {
       onReady(): void;
       onExit(code: number | null): void;
@@ -33,7 +35,9 @@ vi.mock('../../electron/omp-process', () => {
       MockOmpProcess.instances.push(this);
     }
     start = vi.fn(async () => { if (MockOmpProcess.autoReady) this.events.onReady(); });
-    write = vi.fn();
+    write = vi.fn((cmd: Record<string, unknown>) => {
+      MockOmpProcess.autoReply?.(this, cmd);
+    });
     kill = vi.fn();
   }
   return { OmpProcess: MockOmpProcess };
@@ -43,16 +47,18 @@ import { OmpProcessPool } from '../../electron/omp-pool';
 import type { OmpFrame } from '../shared/rpc-types';
 
 function makePool(maxPool = 5) {
-  const seen: Array<{ sessionPath: string; kind: string; code?: number | null; line?: string }> = [];
+  const seen: Array<{ sessionPath: string; kind: string; code?: number | null; line?: string; newPath?: string }> = [];
+  const logs: string[] = [];
   const pool = new OmpProcessPool('C:/fake/omp.exe', {
     onFrame: (sessionPath, _frame) => seen.push({ sessionPath, kind: 'frame' }),
     onReady: (sessionPath) => seen.push({ sessionPath, kind: 'ready' }),
     onExit: (sessionPath, code) => seen.push({ sessionPath, kind: 'exit', code }),
     onStderr: (sessionPath, line) => seen.push({ sessionPath, kind: 'stderr', line }),
-    onLog: () => undefined,
+    onLog: (line) => logs.push(line),
     onReplaced: (sessionPath) => seen.push({ sessionPath, kind: 'replaced' }),
-  }, maxPool);
-  return { pool, seen };
+    onForked: (parentPath, newPath) => seen.push({ sessionPath: parentPath, newPath, kind: 'forked' }),
+  }, maxPool, 500);
+  return { pool, seen, logs };
 }
 
 describe('OmpProcessPool tempKey→realPath frame routing', () => {
@@ -304,5 +310,147 @@ describe('OmpProcessPool spawn / 退出生命周期', () => {
     const sentTypes = lastProc.write.mock.calls.map((c) => (c[0] as { type?: string } | undefined)?.type);
     expect(sentTypes).toContain('resume');
     pool.killAll();
+  });
+});
+
+describe('OmpProcessPool Windows 路径规范化、-r 分叉自对齐与诊断日志', () => {
+  const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'omp-pool-norm-'));
+
+  it('Windows 下仅大小写/分隔符不同的 sessionPath 复用同一在线进程，不拉双进程且记录 spawn/reuse/evict 日志', async () => {
+    const { OmpProcess } = await import('../../electron/omp-process');
+    const Mock = OmpProcess as unknown as { instances: unknown[] };
+    const { pool, logs } = makePool();
+    const before = Mock.instances.length;
+
+    const pUpper = path.join(cwd, '--D--code-OMP-UI--', 'sess1.jsonl');
+    const pLower = pUpper.replace('--D--code-OMP-UI--', '--d--code-omp-ui--').replace(/\\/g, '/');
+
+    const e1 = await pool.acquire(pUpper, cwd, 'yolo');
+    if (process.platform === 'win32') {
+      const e2 = await pool.acquire(pLower, cwd, 'yolo');
+      expect(e2).toBe(e1);
+      expect(Mock.instances.length).toBe(before + 1);
+      expect(pool.has(pLower)).toBe(true);
+      expect(pool.get(pLower)).toBe(e1);
+      // 仅大小写差异的 renameKey 不得误判 clash 杀自己
+      const renamed = pool.renameKey(pUpper, pLower);
+      expect(renamed).toBe(e1);
+      expect(pool.has(pUpper)).toBe(true);
+      // pin/unpin 同样大小写无关
+      pool.pin(pUpper, 'req-1');
+      pool.unpin(pLower, 'req-1');
+      expect(logs.some((l) => l.includes('[pool] spawn'))).toBe(true);
+      expect(logs.some((l) => l.includes('[pool] reuse'))).toBe(true);
+    }
+    pool.evict(pUpper);
+    expect(logs.some((l) => l.includes('[pool] evict'))).toBe(true);
+    pool.killAll();
+  });
+
+  it('-r 恢复触发 continuationOf 分叉时：在 acquire 返回前自动 renameKey、派发 onForked、并保留短别名转发', async () => {
+    const { OmpProcess } = await import('../../electron/omp-process');
+    const Mock = OmpProcess as unknown as {
+      autoReply: ((proc: { events: { onFrame(f: unknown): void } }, cmd: Record<string, unknown>) => void) | null;
+    };
+    const subDir = path.join(cwd, '--D--code-OMP-UI--');
+    fs.mkdirSync(subDir, { recursive: true });
+    const parentFile = path.join(subDir, 'parent.jsonl');
+    const forkedFile = path.join(subDir, 'forked.jsonl');
+    fs.writeFileSync(parentFile, '{"type":"session","id":"p1","cwd":"D:\\\\code\\\\OMP-UI"}\n');
+    fs.writeFileSync(forkedFile, '{"type":"session","id":"f1","cwd":"D:\\\\code\\\\OMP-UI","continuationOf":"p1"}\n');
+
+    const canonicalParent = fs.realpathSync.native(parentFile);
+    const canonicalForked = fs.realpathSync.native(forkedFile);
+
+    Mock.autoReply = (proc, cmd) => {
+      if (cmd.type === 'get_state' && typeof cmd.id === 'string') {
+        queueMicrotask(() => {
+          proc.events.onFrame({
+            type: 'response',
+            id: cmd.id,
+            command: 'get_state',
+            success: true,
+            data: { sessionFile: forkedFile },
+          });
+        });
+      } else if (cmd.type === 'prompt' && typeof cmd.id === 'string') {
+        queueMicrotask(() => {
+          proc.events.onFrame({
+            type: 'response',
+            id: cmd.id,
+            command: 'prompt',
+            success: true,
+            data: { ok: true },
+          });
+        });
+      }
+    };
+
+    try {
+      const { pool, seen } = makePool();
+      const entry = await pool.acquire(parentFile, cwd, 'yolo');
+
+      // 1) acquire resolve 时已完成 renameKey，杜绝 acquire→prompt 竞态
+      expect(entry.sessionPath).toBe(canonicalForked);
+      expect(entry.forkedFrom).toBe(canonicalParent);
+      expect(pool.has(canonicalForked)).toBe(true);
+      expect(pool.has(canonicalParent)).toBe(false);
+
+      // 2) onForked 在 onReady 之前发出，且 onReady 携带分叉后的新路径
+      expect(seen.find((x) => x.kind === 'forked')).toEqual({
+        sessionPath: canonicalParent,
+        newPath: canonicalForked,
+        kind: 'forked',
+      });
+      expect(seen.filter((x) => x.kind === 'ready').map((x) => x.sessionPath)).toEqual([canonicalForked]);
+
+      // 3) 短别名转发：在途旧 key 发 prompt 不会报 omp process not online
+      const promptRes = await pool.send(canonicalParent, { type: 'prompt', message: 'hi' });
+      expect(promptRes.success).toBe(true);
+
+      // 4) 分叉进程退出后短别名自动清理
+      pool.evict(canonicalForked);
+      expect(pool.get(canonicalParent)).toBeUndefined();
+    } finally {
+      Mock.autoReply = null;
+    }
+  });
+
+  it('-r 恢复时 get_state 仅返回大小写不同的同一路径：不触发 onForked，静默规范化', async () => {
+    const { OmpProcess } = await import('../../electron/omp-process');
+    const Mock = OmpProcess as unknown as {
+      autoReply: ((proc: { events: { onFrame(f: unknown): void } }, cmd: Record<string, unknown>) => void) | null;
+    };
+    const subDir = path.join(cwd, '--D--code-CaseOnly--');
+    fs.mkdirSync(subDir, { recursive: true });
+    const realFile = path.join(subDir, 'same.jsonl');
+    fs.writeFileSync(realFile, '{"type":"session","id":"s1","cwd":"D:\\\\code\\\\OMP-UI"}\n');
+    const canonical = fs.realpathSync.native(realFile);
+    const altCasing = process.platform === 'win32' ? realFile.toLowerCase() : realFile;
+
+    Mock.autoReply = (proc, cmd) => {
+      if (cmd.type === 'get_state' && typeof cmd.id === 'string') {
+        queueMicrotask(() => {
+          proc.events.onFrame({
+            type: 'response',
+            id: cmd.id,
+            command: 'get_state',
+            success: true,
+            data: { sessionFile: altCasing },
+          });
+        });
+      }
+    };
+
+    try {
+      const { pool, seen } = makePool();
+      const entry = await pool.acquire(altCasing, cwd, 'yolo');
+      expect(entry.sessionPath).toBe(canonical);
+      expect(entry.forkedFrom).toBeUndefined();
+      expect(seen.filter((x) => x.kind === 'forked')).toEqual([]);
+      pool.killAll();
+    } finally {
+      Mock.autoReply = null;
+    }
   });
 });

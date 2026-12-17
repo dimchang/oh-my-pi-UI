@@ -3,7 +3,7 @@
  */
 
 import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
-import { IPC, type OmpApi, type FileEntry, type PickedFile, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type OmpProviderConfig, type CustomCssConfig, type AutomationsFile, type AutomationTask, type AutomationRun, type WecomBridgeConfig, type WecomBridgeStatus } from '../src/shared/ipc-channels';
+import { IPC, type OmpApi, type FileEntry, type PickedFile, type WorkspacesFile, type ApprovalMode, type AcquireOptions, type SessionForkedPayload, type OmpProviderConfig, type CustomCssConfig, type AutomationsFile, type AutomationTask, type AutomationRun, type WecomBridgeConfig, type WecomBridgeStatus } from '../src/shared/ipc-channels';
 // 审查 P1 修复：下方 api 签名引用了这三个类型，缺导入会让 typecheck 全程红着
 import type { RpcCommand, OmpFrame, ModelInfo } from '../src/shared/rpc-types';
 import type {
@@ -53,7 +53,8 @@ const api: OmpApi = {
   onExit: (cb) => subscribe<{ sessionPath: string; code: number | null }>(IPC.OmpExit, cb),
   onStderr: (cb) => subscribe<{ sessionPath: string; line: string }>(IPC.OmpStderr, cb),
   onNotFound: (cb) => subscribe<string>(IPC.OmpNotFound, cb),
-  // issue 85: RendererReady handler 为无参 no-op（pool 按需 lazy acquire），不再传死参 initialCwd
+  onSessionForked: (cb) => subscribe<SessionForkedPayload>(IPC.OmpSessionForked, cb),
+  // 通知主进程 renderer 就绪并取回当前在线会话列表（桌面端 reload 同步在线态）
   notifyReady: () => ipcRenderer.invoke(IPC.RendererReady),
 
   // M5: 工作空间

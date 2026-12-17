@@ -15,6 +15,8 @@ import {
   pushCrashInterruptToast,
   parseModelRestoreError,
   SESSION_STALL_MS,
+  resolveStoreSessionKey,
+  findByNormalizedKey,
 } from './store';
 import { isCrashAbortedMessage, lastUserTextFromChat, CRASH_RECOVER_TOAST } from './utils/crash-interrupt';
 import { isToolMountNotice } from '../shared/notice-filter';
@@ -151,12 +153,13 @@ export default function App(): React.ReactElement {
   /** 刷新某会话进程的状态栏（model/thinkingLevel/contextUsage 等）。
    *  多进程下这些是 per-session 的，所以必须带 sessionPath 路由。 */
   const refreshState = useCallback((sessionPath?: string): Promise<void> => {
-    const sp = sessionPath ?? useApp.getState().currentSessionPath;
-    if (!sp) return Promise.resolve();
+    const rawSp = sessionPath ?? useApp.getState().currentSessionPath;
+    if (!rawSp) return Promise.resolve();
+    const sp = resolveStoreSessionKey(useApp.getState(), rawSp);
     // 会话统计（tokens/费用/消息数）与 get_state 并行拉取；
     // 仅当返回时该会话仍是当前显示会话才写入，避免切会话后串数据。
     void rpc.getSessionStats(sp).then((sr) => {
-      if (sr.success && sr.data && sp === useApp.getState().currentSessionPath) {
+      if (sr.success && sr.data && pathsEqual(sp, useApp.getState().currentSessionPath ?? '')) {
         useApp.getState().setState({ sessionStats: sr.data });
       }
     }).catch(() => undefined);
@@ -164,7 +167,7 @@ export default function App(): React.ReactElement {
     return rpc.getState(sp).then((r) => {
       if (r.success && r.data) {
         const d = r.data as RpcSessionState;
-        const isCurrent = sp === useApp.getState().currentSessionPath;
+        const isCurrent = pathsEqual(sp, useApp.getState().currentSessionPath ?? '');
         // 该会话进程的真实模型存进 per-session 快照（无论是否当前显示会话都记）：
         // 切回它时能立刻回显自己的模型，不用等这次 get_state 往返（2026-10-25）。
         if (d.model) useApp.getState().setSessionModel(sp, d.model);
@@ -194,15 +197,28 @@ export default function App(): React.ReactElement {
             usageLimit: d.usageLimit,
           } : {}),
           // isStreaming/isAborting 仍由 procStateMap 驱动；但若镜像与 omp 真值漂移
-          // （agent_end 帧丢失），下面立即校正——选中即对账，不等 30s 看门狗。
+          // （agent_end 帧丢失，或页面刚重载进来时后台本来就在流式生成），下面双向校正。
         });
+        const stNow = useApp.getState();
+        const psNow = findByNormalizedKey(stNow.procStateMap, sp);
         // 流式状态对账（2026-09-16 橙点常亮修复）：omp 报已结束而本侧镜像仍 streaming
         // → 以 omp 为准重置（含新鲜度守卫，见 shouldHealStuckStreaming）。
-        const stNow = useApp.getState();
-        if (shouldHealStuckStreaming(stNow.procStateMap[sp], d.isStreaming, sentAt)) {
+        if (shouldHealStuckStreaming(psNow, d.isStreaming, sentAt)) {
           stNow.setProcState(sp, { isStreaming: false, isAborting: false, stuckSince: undefined });
-          if (sp === useApp.getState().currentSessionPath) {
+          if (pathsEqual(sp, useApp.getState().currentSessionPath ?? '')) {
             useApp.getState().setState({ isStreaming: false, isAborting: false });
+          }
+        } else if (d.isStreaming === true && !psNow?.isStreaming && (psNow?.lastFrameAt ?? 0) <= sentAt) {
+          // 远程 WebView / 桌面端重载进入正在运行的会话：procStateMap 初始 isStreaming=false，
+          // 按 get_state 真值同步为 true（新鲜度守卫：往返期间若已收帧则以帧流为准），立刻呈现流式态与停止按钮。
+          stNow.setProcState(sp, {
+            status: 'online',
+            isStreaming: true,
+            isAborting: false,
+            lastFrameAt: psNow?.lastFrameAt || Date.now(),
+          });
+          if (pathsEqual(sp, useApp.getState().currentSessionPath ?? '')) {
+            useApp.getState().setState({ isStreaming: true, isAborting: false });
           }
         }
         // 注意：这里**不做** lastModel 自动恢复——refreshState 的触发点很多（切会话/
@@ -320,7 +336,7 @@ export default function App(): React.ReactElement {
         const mm = sr.data as ModelInfo;
         useApp.getState().setSessionModel(sessionPath, mm);
         remember({ provider: mm.provider, id: mm.id, name: mm.name });
-        if (sessionPath === useApp.getState().currentSessionPath) {
+        if (pathsEqual(sessionPath, useApp.getState().currentSessionPath ?? '')) {
           useApp.getState().setState({ model: mm });
         }
       }).catch(() => undefined);
@@ -345,7 +361,7 @@ export default function App(): React.ReactElement {
     // 会话进程已不在线（被 LRU 淘汰 / 退出 / 尚未拉起）→ 不盲发命令，避免主进程抛
     // "omp process not online"（渲染层状态由 OmpExit 事件同步为 offline）；
     // 重新拉起后 onReady 会再次调用本函数拉取命令列表。
-    if (useApp.getState().procStateMap[sessionPath]?.status !== 'online') return;
+    if (findByNormalizedKey(useApp.getState().procStateMap, sessionPath)?.status !== 'online') return;
     void rpc.getAvailableCommands(sessionPath).then((r) => {
       if (r.success && r.data) {
         const cmds = r.data.commands;
@@ -487,6 +503,85 @@ export default function App(): React.ReactElement {
     useApp.getState().migrateTempRealPath(cur, realPath);
     void rpc.renameKey(cur, realPath).catch(() => undefined);
   }, []);
+
+  /** 已弹过分叉提示的 newPath 集合（去重：onSessionForked 广播与 acquire 返回值可能先后到达）。 */
+  const notifiedForksRef = useRef<Set<string>>(new Set());
+
+  /** 处理 `-r` 恢复历史会话时 omp 因并发占用自动 `continuationOf` 分叉到新文件。
+   *  与 `applySessionRekey`（仅用于 __new_ 假占位迁移）本质不同：
+   *   - 父会话仍真实存在于磁盘，必须完整保留父会话的 sessions 条目、自定义名、模型记录与历史缓冲；
+   *   - 向新分叉**复制**模型与「始终允许」规则；把在线进程态、待应答 UI 请求与当前指针切到新分叉；
+   *   - 刷新会话列表使父会话与新分叉并存，若当前正在查看父会话则切到新分叉并给轻提示。 */
+  const applySessionFork = useCallback((parentPath: string, newPath: string): void => {
+    if (!parentPath || !newPath || pathsEqual(parentPath, newPath)) return;
+    const st = useApp.getState();
+    const resolvedParent = resolveStoreSessionKey(st, parentPath);
+    const parentPs = findByNormalizedKey(st.procStateMap, resolvedParent);
+    const procStateMap = { ...st.procStateMap };
+    procStateMap[resolvedParent] = {
+      ...(parentPs ?? { status: 'offline' as const, isStreaming: false, isAborting: false }),
+      status: 'offline',
+      isStreaming: false,
+      isAborting: false,
+    };
+    procStateMap[newPath] = {
+      status: 'online',
+      isStreaming: parentPs?.isStreaming ?? false,
+      isAborting: parentPs?.isAborting ?? false,
+      lastFrameAt: parentPs?.lastFrameAt,
+    };
+    const uiQueue = st.uiQueue.map((q) =>
+      q.sessionPath && pathsEqual(q.sessionPath, resolvedParent)
+        ? { ...q, sessionPath: newPath }
+        : q,
+    );
+    // 复制父会话的「始终允许」规则到新分叉，同时保留父会话原规则
+    const permAllow = { ...st.permAllow };
+    for (const [k, v] of Object.entries(st.permAllow)) {
+      const sep = k.indexOf('::');
+      if (sep > 0 && pathsEqual(k.slice(0, sep), resolvedParent)) {
+        const suffix = k.slice(sep);
+        if (!(`${newPath}${suffix}` in permAllow)) permAllow[`${newPath}${suffix}`] = v;
+      }
+    }
+    const restoringModel = pendingModelRestore.current.get(resolvedParent);
+    if (restoringModel) {
+      pendingModelRestore.current.delete(resolvedParent);
+      pendingModelRestore.current.set(newPath, restoringModel);
+    }
+    const isViewingParent = Boolean(st.currentSessionPath && pathsEqual(st.currentSessionPath, resolvedParent));
+    const sessionsMap = { ...st.sessionsMap };
+    const parentBuf = sessionsMap[resolvedParent];
+    if (!sessionsMap[newPath] && parentBuf) {
+      sessionsMap[newPath] = [...parentBuf];
+    }
+    const parentModel = findByNormalizedKey(st.lastModelMap, resolvedParent);
+    const parentSnapModel = findByNormalizedKey(st.sessionModels, resolvedParent);
+    st.setState({
+      procStateMap,
+      uiQueue,
+      permAllow,
+      sessionsMap,
+      ...(isViewingParent ? { currentSessionPath: newPath } : {}),
+    });
+    if (parentModel && !findByNormalizedKey(st.lastModelMap, newPath)) {
+      useApp.getState().seedSessionModel(newPath, parentModel);
+    } else if (parentSnapModel && !findByNormalizedKey(st.sessionModels, newPath)) {
+      useApp.getState().setSessionModel(newPath, parentSnapModel);
+    }
+    if (isViewingParent) {
+      useApp.getState().migrateComposerDraft(resolvedParent, newPath);
+      const forkNorm = cwdKey(newPath);
+      if (!notifiedForksRef.current.has(forkNorm)) {
+        notifiedForksRef.current.add(forkNorm);
+        pushToast('原会话正被其他进程占用，已自动延续到新分叉会话', 'info');
+      }
+    }
+    if (!st.sessions.some((x) => pathsEqual(x.path, newPath))) {
+      useApp.getState().markPendingLocalSession(newPath);
+    }
+    void refreshSessions();
+  }, [pushToast, refreshSessions]);
 
   /** spawn 之后把 key 换成 omp 分配的真实 sessionFile（幂等；只处理"新建未提交"的会话）。
    *
@@ -810,13 +905,14 @@ export default function App(): React.ReactElement {
           useApp.getState().pushToast(`✅ 定时任务「${autoRun.taskName}」已完成`, 'info');
         }
         // 仅当 agent_end 来自当前显示会话，才刷新状态栏
-        if (sp && sp === useApp.getState().currentSessionPath) {
+        if (sp && pathsEqual(sp, useApp.getState().currentSessionPath ?? '')) {
           void refreshState(sp);
         }
       }
     });
 
-    const offReady = window.omp.onReady((sessionPath: string) => {
+    const offReady = window.omp.onReady((rawSessionPath: string) => {
+      const sessionPath = resolveStoreSessionKey(useApp.getState(), rawSessionPath);
       lastReadyAtRef.current.set(sessionPath, Date.now());
       // 首次任意进程 ready → 解除"正在连接"遮罩
       useApp.getState().setReady(true);
@@ -843,11 +939,11 @@ export default function App(): React.ReactElement {
         });
       pendingModelRestore.current.set(sessionPath, restoring);
       // 若 ready 的是当前显示会话，刷新状态栏 + 加载历史
-      if (sessionPath === useApp.getState().currentSessionPath) {
+      if (pathsEqual(sessionPath, useApp.getState().currentSessionPath ?? '')) {
         void refreshState(sessionPath).then(() => {
           const st = useApp.getState();
           const resumed = st.sessions.find((x) => x.id === st.sessionId);
-          if (resumed && resumed.path === sessionPath) {
+          if (resumed && pathsEqual(resumed.path, sessionPath)) {
             st.loadSessionMessages(resumed.path);
           }
         });
@@ -855,7 +951,8 @@ export default function App(): React.ReactElement {
       refreshCommands(sessionPath);
     });
 
-    const offExit = window.omp.onExit(({ sessionPath, code }) => {
+    const offExit = window.omp.onExit(({ sessionPath: rawSessionPath, code }) => {
+      const sessionPath = resolveStoreSessionKey(useApp.getState(), rawSessionPath);
       // 定时任务会话进程退出且尚未收到 agent_end → 记失败（正常完成的在 agent_end 已删映射）
       const autoRun = automationRuns.current.get(sessionPath);
       if (autoRun) {
@@ -961,8 +1058,12 @@ export default function App(): React.ReactElement {
       useApp.getState().pushStderr(line);
     });
 
-    return () => { offEvent(); offReady(); offExit(); offStderr(); };
-  }, [pushToast, refreshState, refreshSessions, refreshCommands, restoreSessionModel, migrateTempSession, adoptRealSessionId]);
+    const offForked = window.omp.onSessionForked?.(({ parentPath, newPath }) => {
+      applySessionFork(parentPath, newPath);
+    });
+
+    return () => { offEvent(); offReady(); offExit(); offStderr(); offForked?.(); };
+  }, [pushToast, refreshState, refreshSessions, refreshCommands, restoreSessionModel, migrateTempSession, adoptRealSessionId, applySessionFork]);
 
   // 渲染进程挂载：加载 workspaces，完成后通知主进程 renderer 就绪（多进程下主进程不再直接起 omp）
   const workspacesLoaded = useApp((s) => s.workspacesLoaded);
@@ -971,8 +1072,19 @@ export default function App(): React.ReactElement {
   }, [loadAndReconcileWorkspaces]);
   useEffect(() => {
     if (workspacesLoaded) {
-      // issue 85: notifyReady 不再传 initialCwd（主进程 handler 为 no-op，pool 按需 lazy acquire）
-      void window.omp.notifyReady();
+      // 通知主进程就绪并同步当前进程池中已在线会话（桌面端 reload 后即可恢复在线态与流式态，不盲目重拉）
+      void window.omp.notifyReady()
+        .then((res) => {
+          if (res && Array.isArray(res.onlinePaths) && res.onlinePaths.length > 0) {
+            const { currentOnline } = applySnapshotOnlinePaths({ onlinePaths: res.onlinePaths });
+            const curPath = useApp.getState().currentSessionPath;
+            if (currentOnline && curPath) {
+              void refreshState(curPath);
+              refreshCommands(curPath);
+            }
+          }
+        })
+        .catch(() => undefined);
       // 启动即拉取磁盘技能清单：侧栏"技能"卡片计数与技能页同源。
       // 此前卡片在 skills 未加载时回退到 slashCommands（omp 运行时挂载命令，含内置/插件技能），
       // 导致卡片显示 13、点进技能页磁盘扫描只有 8 的不一致（issue 用户实测）。
@@ -980,7 +1092,7 @@ export default function App(): React.ReactElement {
         .then((list) => useApp.getState().setSkills(list))
         .catch(() => undefined); // 主进程不可用等静默，SkillsPanel 挂载时会再刷
     }
-  }, [workspacesLoaded]);
+  }, [workspacesLoaded, refreshState, refreshCommands]);
 
 
   // ---- 键盘快捷键 ----
@@ -1160,7 +1272,11 @@ export default function App(): React.ReactElement {
       }
       const doBtw = async () => {
         let key = await resolveSessionKey(sp!);
-        await rpc.acquire(key, cwd, approvalMode);
+        const acq = await rpc.acquire(key, cwd, approvalMode);
+        if (acq?.sessionPath && !pathsEqual(acq.sessionPath, key)) {
+          if (acq.forkedFrom) applySessionFork(key, acq.sessionPath);
+          key = acq.sessionPath;
+        }
         key = await adoptRealSessionId(key);
         useApp.getState().setBtwPanel({
           open: true,
@@ -1214,7 +1330,12 @@ export default function App(): React.ReactElement {
       // temp key 进程若已离线：先迁移到落盘的 realPath，避免 acquire(tempKey) 全新
       // spawn 裂出第二个会话（2026-09-14 bet_zp 事故根因）。
       let key = await resolveSessionKey(sp!);
-      await rpc.acquire(key, cwd, approvalMode);
+      const acq = await rpc.acquire(key, cwd, approvalMode);
+      // `-r` 若触发 omp continuationOf 分叉，acquire 返回最终生效路径：先切到新分叉再 appendUserMessage / prompt
+      if (acq?.sessionPath && !pathsEqual(acq.sessionPath, key)) {
+        if (acq.forkedFrom) applySessionFork(key, acq.sessionPath);
+        key = acq.sessionPath;
+      }
       // 新建会话若刚被重新拉起（旧 id 的文件从未存在），omp 会分配新的 sessionFile：
       // 把条目/指针改到新 id 上，避免"侧栏 id 与实际落盘文件不一致"。
       key = await adoptRealSessionId(key);
@@ -1251,7 +1372,7 @@ export default function App(): React.ReactElement {
       if (maybeOpenModelRestore(err, sp!, cwd, approvalMode)) return;
       pushToast(`发送失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     });
-  }, [pushToast, refreshSessions, resolveSessionKey, autoNameTempSession, maybeOpenModelRestore]);
+  }, [pushToast, refreshSessions, resolveSessionKey, autoNameTempSession, maybeOpenModelRestore, applySessionFork]);
 
   /** omp 18.7+ `--restore`：进程崩溃后恢复中断的最后回合（保留完整上下文与中间工具状态） */
   const restoreCrashedSession = useCallback(async (sessionPath?: string) => {
@@ -1270,10 +1391,16 @@ export default function App(): React.ReactElement {
     const purge = window.setTimeout(() => selfRestartKeys.current.delete(path), 5000);
     try {
       await rpc.release(path).catch(() => undefined);
-      await rpc.acquire(path, cwd, approvalMode, { restore: true });
+      const acq = await rpc.acquire(path, cwd, approvalMode, { restore: true });
+      let effectivePath = path;
+      if (acq?.sessionPath && !pathsEqual(acq.sessionPath, path)) {
+        if (acq.forkedFrom) applySessionFork(path, acq.sessionPath);
+        effectivePath = acq.sessionPath;
+      }
       useApp.getState().clearCrashInterrupted(path);
-      void refreshState(path);
-      useApp.getState().loadSessionMessages(path);
+      if (effectivePath !== path) useApp.getState().clearCrashInterrupted(effectivePath);
+      void refreshState(effectivePath);
+      useApp.getState().loadSessionMessages(effectivePath);
       pushToast('已重新拉起会话并发送 resume 续跑中断回合（中断的子代理不会自动续跑）', 'info');
     } catch (err) {
       selfRestartKeys.current.delete(path);
@@ -1282,7 +1409,7 @@ export default function App(): React.ReactElement {
         pushToast(`恢复中断回合失败：${err instanceof Error ? err.message : String(err)}`, 'error');
       }
     }
-  }, [pushToast, refreshState, maybeOpenModelRestore]);
+  }, [pushToast, refreshState, maybeOpenModelRestore, applySessionFork]);
 
   /** 0.5.39 / 0.5.40：重发上一条用户消息（仅文本，附件需重新添加）。
    *  右下角红色 toast 的按钮入口；只作用于当前显示会话，避免串台。 */
@@ -1335,7 +1462,11 @@ export default function App(): React.ReactElement {
       );
       // 同 onSend：temp key 进程离线时先迁移到落盘 realPath，避免分裂
       let key = await resolveSessionKey(sp!);
-      await rpc.acquire(key, cwd, approvalMode);
+      const acq = await rpc.acquire(key, cwd, approvalMode);
+      if (acq?.sessionPath && !pathsEqual(acq.sessionPath, key)) {
+        if (acq.forkedFrom) applySessionFork(key, acq.sessionPath);
+        key = acq.sessionPath;
+      }
       key = await adoptRealSessionId(key);
       await awaitModelRestore(key);
       appendedKey = key;
@@ -1360,7 +1491,7 @@ export default function App(): React.ReactElement {
       if (maybeOpenModelRestore(err, sp!, cwd, approvalMode)) return;
       pushToast(`引导失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     });
-  }, [pushToast, refreshSessions, resolveSessionKey, autoNameTempSession]);
+  }, [pushToast, refreshSessions, resolveSessionKey, autoNameTempSession, maybeOpenModelRestore, applySessionFork]);
 
   /** 排队（follow_up）：等当前 agent turn 跑完再处理（不打断当前 tool/t）。 */
   const onQueue = useCallback((text: string, attachments?: Attachment[]) => {
@@ -1384,7 +1515,11 @@ export default function App(): React.ReactElement {
       );
       // 同 onSend：temp key 进程离线时先迁移到落盘 realPath，避免分裂
       let key = await resolveSessionKey(sp!);
-      await rpc.acquire(key, cwd, approvalMode);
+      const acq = await rpc.acquire(key, cwd, approvalMode);
+      if (acq?.sessionPath && !pathsEqual(acq.sessionPath, key)) {
+        if (acq.forkedFrom) applySessionFork(key, acq.sessionPath);
+        key = acq.sessionPath;
+      }
       key = await adoptRealSessionId(key);
       await awaitModelRestore(key);
       // 显式传 key（同 onSend，P0-3）：气泡与 follow_up 目标必须同一会话
@@ -1410,7 +1545,7 @@ export default function App(): React.ReactElement {
       if (maybeOpenModelRestore(err, sp!, cwd, approvalMode)) return;
       pushToast(`排队失败：${err instanceof Error ? err.message : String(err)}`, 'error');
     });
-  }, [pushToast, refreshSessions, resolveSessionKey, autoNameTempSession]);
+  }, [pushToast, refreshSessions, resolveSessionKey, autoNameTempSession, maybeOpenModelRestore, applySessionFork]);
 
   // 中止当前 agent 轮
   const onAbort = useCallback(() => {
@@ -1627,7 +1762,7 @@ export default function App(): React.ReactElement {
     }
   }, [pushToast, resolveAndSelectNewSession, refreshSessions, refreshState, adoptRealSessionId, restoreSessionModel]);
 
-  // 启动时加载会话列表，初始化首个显示会话（取 currentWorkspace 下 mtime 最大者，懒 acquire）
+  // 启动时加载会话列表，初始化首个显示会话（取 currentWorkspace 下 mtime 最大者，浏览态懒加载不急切 acquire）
   useEffect(() => {
     if (!workspacesLoaded) return;
     void refreshSessions().then(() => {
@@ -1643,43 +1778,50 @@ export default function App(): React.ReactElement {
       }
       // P1 护栏（2026-09-14 修复）：仅当当前没有任何选中会话时才自动选 mtime 最新会话。
       // 旧实现无条件抢指针——用户已进入某个（新）会话时会被强行切回旧会话。
-      if (st.currentSessionPath) return;
+      if (st.currentSessionPath) {
+        if (!st.ready) st.setReady(true);
+        return;
+      }
       const newest = st.sessions
         .filter((x) => cwdKey(x.cwd) === cwdKey(cwd))
         .sort((a, b) => b.mtime - a.mtime)[0];
       if (newest) {
+        const ownModel = findByNormalizedKey(st.sessionModels, newest.path)
+          ?? findByNormalizedKey(st.lastModelMap, newest.path)
+          ?? undefined;
         st.setCurrentSessionPath(newest.path);
         st.loadSessionMessages(newest.path);
-        // 懒拉起该会话的进程（带 -c 续接历史）。
-        // 失败只 toast，不级联换工作区重试 —— 对有效 cwd 的失败大概率是 omp 瞬时问题
-        // （二进制缺失/端口占用），盲目换工作区会在错误目录偷偷新建会话。
-        const approvalMode = st.currentWorkspace()?.approvalMode ?? 'yolo';
-        const acquireStartedAt = Date.now();
-        void rpc.acquire(newest.path, cwd, approvalMode)
-          .then(() => {
-            const stNow = useApp.getState();
-            stNow.setReady(true);
-            stNow.setOmpExited(null);
-            stNow.setProcState(newest.path, { status: 'online' });
-            const readyFired = (lastReadyAtRef.current.get(newest.path) ?? 0) >= acquireStartedAt;
-            if (!readyFired && stNow.currentSessionPath === newest.path) {
-              void refreshState(newest.path);
-              refreshCommands(newest.path);
-            }
-          })
-          .catch((e) => {
-            const msg = e instanceof Error ? e.message : String(e);
-            // spawn 中途被主动释放/重载（pool evict 中止 spawn）属预期，不报错
-            if (/spawn aborted/.test(msg)) return;
-            pushToast(`拉起会话失败：${msg}`, 'error');
+        // 与 onSelectSession 对齐：首屏/WebView 重载仅做浏览态展示，不再无条件急切 acquire，
+        // 避免仅查看页面就触发多余的 omp -r 或抢占进程池。先解除「正在连接」遮罩使输入框可用，
+        // 若主进程/快照已报告该会话在线则直接刷状态栏与流式态，否则等输入聚焦或发消息时按需懒拉起。
+        st.setReady(true);
+        st.setOmpExited(null);
+        const stNow = useApp.getState();
+        const ps = findByNormalizedKey(stNow.procStateMap, newest.path);
+        if (ps?.status === 'online') {
+          stNow.setState({
+            model: ownModel as ModelInfo | undefined,
+            isStreaming: ps.isStreaming ?? false,
+            isAborting: ps.isAborting ?? false,
           });
+          void refreshState(newest.path);
+          refreshCommands(newest.path);
+        } else {
+          stNow.setState({
+            model: ownModel as ModelInfo | undefined,
+            thinkingLevel: undefined,
+            contextUsage: undefined,
+            tokensPerSecond: undefined,
+            sessionStats: undefined,
+          });
+        }
       } else {
         // 当前工作空间没有任何会话（例如用户手动清空了 .omp/agent/sessions）：
         // 必须新建一个会话并拉起进程，否则 ready 永远不会变 true，UI 会卡死。
         void onNewSession(cwd);
       }
     });
-  }, [workspacesLoaded, refreshSessions, pushToast, onNewSession, refreshState, refreshCommands]);
+  }, [workspacesLoaded, refreshSessions, loadAndReconcileWorkspaces, pushToast, onNewSession, refreshState, refreshCommands]);
 
   /** 丢弃「新建后从未提交过消息」的会话（2026-10-25 起 key 可能是真实 sessionFile，
    *  不再只是 `__new_` 占位）：用户新建会话、没发消息就走了。
@@ -2011,12 +2153,12 @@ export default function App(): React.ReactElement {
     // 各会话独立进程，互不中断。显示该会话缓冲（或磁盘历史），同步全局 isStreaming。
     useApp.getState().setCurrentSessionPath(s.path);
     const stNow = useApp.getState();
-    const ps = stNow.procStateMap[s.path];
+    const ps = findByNormalizedKey(stNow.procStateMap, s.path);
     // 模型按会话回显（2026-10-25）：优先用该会话进程真实的模型快照，其次用它的持久化记录；
     // 都没有就是 undefined（在线会话由下面的 refreshState 拉真值）。
     // **绝不**沿用全局 model —— 那正是「B 会话切了 GLM，A 会话显示也变成 GLM」的来源。
-    const ownModel = stNow.sessionModels[s.path]
-      ?? stNow.lastModelMap[s.path]
+    const ownModel = findByNormalizedKey(stNow.sessionModels, s.path)
+      ?? findByNormalizedKey(stNow.lastModelMap, s.path)
       ?? undefined;
     useApp.getState().setState({
       messages: stNow.sessionsMap[s.path] ?? [],
@@ -2107,20 +2249,25 @@ export default function App(): React.ReactElement {
       }
       const approvalMode = useApp.getState().workspaces.find((w) => cwdKey(w.cwd) === cwdKey(s.cwd))?.approvalMode ?? 'yolo';
       // 拉起该会话的进程（branch/fork 作用于该进程的 current = s.path），不调 switchSession
-      void rpc.acquire(s.path, s.cwd, approvalMode).then(async () => {
-        let r = await rpc.branch(s.path, entryId);
+      void rpc.acquire(s.path, s.cwd, approvalMode).then(async (acq) => {
+        let targetPath = s.path;
+        if (acq?.sessionPath && !pathsEqual(acq.sessionPath, s.path)) {
+          if (acq.forkedFrom) applySessionFork(s.path, acq.sessionPath);
+          targetPath = acq.sessionPath;
+        }
+        let r = await rpc.branch(targetPath, entryId);
         // omp 18.8+ 引入 fork（替代旧 branch 命名）：若 branch 返回不支持则自动回退 fork
         if (!r.success) {
-          const rFork = await rpc.fork(s.path, entryId).catch(() => null);
+          const rFork = await rpc.fork(targetPath, entryId).catch(() => null);
           if (rFork?.success) r = rFork;
         }
         if (r.success && r.data) {
           const d = r.data as { text?: string; cancelled?: boolean };
           if (d.cancelled) { pushToast('分叉已取消', 'info'); return; }
           if (d.text) useApp.getState().setDraftInput(d.text);
-          useApp.getState().setCurrentSessionPath(s.path);
+          useApp.getState().setCurrentSessionPath(targetPath);
           void refreshSessions();
-          useApp.getState().loadSessionMessages(s.path, { force: true });
+          useApp.getState().loadSessionMessages(targetPath, { force: true });
           pushToast('分叉成功，可编辑消息后重新发送', 'info');
         } else {
           pushToast(`分叉失败：${r.error ?? '未知错误'}`, 'error');
@@ -2131,7 +2278,7 @@ export default function App(): React.ReactElement {
         }
       });
     }).catch((e) => pushToast(`分叉失败：${e instanceof Error ? e.message : String(e)}`, 'error'));
-  }, [pushToast, refreshSessions, maybeOpenModelRestore]);
+  }, [pushToast, refreshSessions, maybeOpenModelRestore, applySessionFork]);
 
   const onCopySessionId = useCallback((s: SessionSummary) => {
     void window.omp.copyText(s.id)
@@ -2153,8 +2300,9 @@ export default function App(): React.ReactElement {
       if (!savePath) return;
       const approvalMode = useApp.getState().workspaces.find((w) => cwdKey(w.cwd) === cwdKey(s.cwd))?.approvalMode ?? 'yolo';
       // 拉起该会话进程，export_html 作用于该进程的 current = s.path
-      await rpc.acquire(s.path, s.cwd, approvalMode);
-      const r = await rpc.exportHtml(s.path, savePath);
+      const acq = await rpc.acquire(s.path, s.cwd, approvalMode);
+      const targetPath = acq?.sessionPath || s.path;
+      const r = await rpc.exportHtml(targetPath, savePath);
       if (r.success) {
         const d = r.data as { path?: string } | undefined;
         pushToast(`已导出: ${d?.path ?? savePath}`, 'info');
@@ -2308,7 +2456,10 @@ export default function App(): React.ReactElement {
   const sessions = useApp((s) => s.sessions);
   // 顶栏标题 = 当前会话名（优先用宿主侧覆盖名，否则用扫盘得到的 title）
   const currentSessionTitle = useApp(
-    (s) => s.sessionNames[s.currentSessionPath ?? ''] ?? s.sessions.find((x) => x.path === s.currentSessionPath)?.title ?? null,
+    (s) =>
+      findByNormalizedKey(s.sessionNames, s.currentSessionPath ?? '')
+      ?? s.sessions.find((x) => pathsEqual(x.path, s.currentSessionPath ?? ''))?.title
+      ?? null,
   );
 
   const showTitleBar = window.omp?.platform === 'win32';
@@ -2844,8 +2995,9 @@ function getWorkDir(): string {
 const prevIdleEchoIds = new Map<string, Set<string>>();
 
 function clearSessionProc(sessionPath: string, opts?: { exitedCode?: number | null; clearPendingEchoes?: boolean }): void {
-  prevIdleEchoIds.delete(sessionPath);
-  useApp.getState().setProcState(sessionPath, {
+  const resolved = resolveStoreSessionKey(useApp.getState(), sessionPath);
+  prevIdleEchoIds.delete(resolved);
+  useApp.getState().setProcState(resolved, {
     status: 'offline',
     isStreaming: false,
     isAborting: false,
@@ -2853,9 +3005,9 @@ function clearSessionProc(sessionPath: string, opts?: { exitedCode?: number | nu
     reconFailCount: 0,
   });
   if (opts?.clearPendingEchoes) {
-    useApp.getState().clearPendingEchoes(sessionPath);
+    useApp.getState().clearPendingEchoes(resolved);
   }
-  if (sessionPath === useApp.getState().currentSessionPath) {
+  if (pathsEqual(resolved, useApp.getState().currentSessionPath ?? '')) {
     useApp.getState().setOmpExited(opts?.exitedCode ?? null);
   }
 }

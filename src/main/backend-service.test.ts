@@ -281,4 +281,36 @@ describe('OmpBackendService', () => {
     const loaded2 = await service.getWorkspaces();
     expect(loaded2.file.showIntermediateText).toBe(true);
   });
+
+  it('broadcasts OmpSessionForked, migrates pending UI requests, and returns onlinePaths on RendererReady', async () => {
+    service.trackPoolFrame('D:\\proj\\parent.jsonl', {
+      type: 'extension_ui_request',
+      id: 'fork-req-1',
+      method: 'confirm',
+      title: 'Continue?',
+    });
+    broadcasts.length = 0;
+
+    service.handlePoolSessionForked('D:\\proj\\parent.jsonl', 'D:\\proj\\forked.jsonl');
+    expect(broadcasts.some((b) =>
+      b.channel === IPC.OmpSessionForked
+      && b.target === 'all'
+      && (b.payload as { parentPath?: string; newPath?: string }).parentPath === 'D:\\proj\\parent.jsonl'
+      && (b.payload as { parentPath?: string; newPath?: string }).newPath === 'D:\\proj\\forked.jsonl',
+    )).toBe(true);
+    expect(service.getStateSnapshot().pendingUiRequests[0]?.sessionPath).toBe('D:\\proj\\forked.jsonl');
+
+    // 迟到的旧路径审批应答通过 keyAliases 与大小写归一校验正常落到分叉后的新会话
+    const resp = await service.rpcSend('d:/proj/parent.jsonl', {
+      type: 'extension_ui_response',
+      id: 'fork-req-1',
+      confirmed: true,
+    });
+    expect((resp as { success?: boolean }).success).toBe(true);
+    expect(poolCalls.filter((c) => c.fn === 'write').pop()?.sp).toBe('D:\\proj\\forked.jsonl');
+
+    // RendererReady 返回当前在线路径列表供桌面端重载同步在线态
+    const readyRes = (await service.invokeChannel(IPC.RendererReady, [], { isRemote: false })) as { onlinePaths?: string[] };
+    expect(readyRes.onlinePaths).toEqual(['/proj/a']);
+  });
 });

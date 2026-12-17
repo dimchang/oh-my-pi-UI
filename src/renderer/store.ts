@@ -826,9 +826,78 @@ export type ConnSnapshot = Pick<
   | 'procStateMap'
 >;
 
+/** 统一按规范化路径查找字典项：先 O(1) 精确命中，未命中再退化为 pathsEqual 匹配（Windows 大小写/分隔符兼容）。 */
+export function findByNormalizedKey<T>(map: Record<string, T> | undefined, key: string): T | undefined {
+  if (!map || !key) return undefined;
+  if (key in map) return map[key];
+  for (const [k, v] of Object.entries(map)) {
+    if (pathsEqual(k, key)) return v;
+  }
+  return undefined;
+}
+
+/** 统一按规范化路径写入字典项：若已有仅大小写/分隔符不同的旧键，顺手合并替换，
+ *  杜绝 workspaces.json 里同时长出 `--d--` 与 `--D--` 两份重复记录。 */
+function upsertByNormalizedKey<T>(map: Record<string, T>, targetKey: string, value: T): Record<string, T> {
+  const next: Record<string, T> = {};
+  for (const [k, v] of Object.entries(map)) {
+    if (k !== targetKey && pathsEqual(k, targetKey)) continue;
+    next[k] = v;
+  }
+  next[targetKey] = value;
+  return next;
+}
+
+/** 合并仅大小写/分隔符不同的重复路径键（加载 workspaces.json 时清洗历史脏数据）。 */
+function dedupeRecordByPath<T>(rec: Record<string, T> | undefined): { record: Record<string, T>; changed: boolean } {
+  if (!rec) return { record: {}, changed: false };
+  const out: Record<string, T> = {};
+  const seen = new Map<string, string>(); // cwdKey -> kept raw key
+  let changed = false;
+  for (const [k, v] of Object.entries(rec)) {
+    const norm = k.startsWith(TEMP_KEY_PREFIX) ? k : cwdKey(k);
+    const prevKey = seen.get(norm);
+    if (prevKey !== undefined && prevKey !== k) {
+      delete out[prevKey];
+      changed = true;
+    }
+    seen.set(norm, k);
+    out[k] = v;
+  }
+  return { record: changed ? out : rec, changed };
+}
+
+/** 把外部传入的 sessionPath 对齐到渲染层 store 当前正在使用的键（O(1) 精确命中，未命中再走 pathsEqual）。 */
+export function resolveStoreSessionKey(
+  s: Pick<AppState, 'currentSessionPath' | 'sessions' | 'sessionsMap' | 'procStateMap'>,
+  incoming: string,
+): string {
+  if (!incoming) return '';
+  if (
+    s.currentSessionPath === incoming ||
+    incoming in s.sessionsMap ||
+    incoming in s.procStateMap ||
+    s.sessions.some((x) => x.path === incoming)
+  ) {
+    return incoming;
+  }
+  if (s.currentSessionPath && pathsEqual(s.currentSessionPath, incoming)) {
+    return s.currentSessionPath;
+  }
+  const listed = s.sessions.find((x) => pathsEqual(x.path, incoming));
+  if (listed) return listed.path;
+  for (const k of Object.keys(s.procStateMap)) {
+    if (pathsEqual(k, incoming)) return k;
+  }
+  for (const k of Object.keys(s.sessionsMap)) {
+    if (pathsEqual(k, incoming)) return k;
+  }
+  return incoming;
+}
+
 /** 当前会话绑定的 omp 进程状态（无会话/尚未拉起时为 undefined）。 */
 export function connProc(s: ConnSnapshot): ProcState | undefined {
-  return s.currentSessionPath ? s.procStateMap[s.currentSessionPath] : undefined;
+  return s.currentSessionPath ? findByNormalizedKey(s.procStateMap, s.currentSessionPath) : undefined;
 }
 
 /** omp 退出码：number=已退出（0 也是退出，不可用 truthy 判断）、null=未退出。 */
@@ -1050,7 +1119,7 @@ export function resolveDesiredSessionModel(
    *  调用点必须显式传 uncommittedSessions 的判定结果。 */
   isNewSession: boolean = sessionPath.startsWith(TEMP_KEY_PREFIX),
 ): { provider: string; id: string; name?: string } | undefined {
-  const recorded = lastModelMap[sessionPath];
+  const recorded = findByNormalizedKey(lastModelMap, sessionPath);
   if (recorded) return recorded;
   if (isNewSession) return lastModel;
   return undefined;
@@ -1248,29 +1317,30 @@ export const useApp = create<AppState>((set, get) => ({
       const hidden = new Set(
         Object.entries(s.tempRealPath)
           .filter(([k]) => liveTempKeys.has(k))
-          .map(([, v]) => v),
+          .map(([, v]) => cwdKey(v)),
       );
       // 墓碑（已删除的会话）：扫盘可能又把它们扫回来（文件删除是异步的），忽略之并按需清理过期项。
       const nowTs = Date.now();
       let suppressedSessions = s.suppressedSessions;
       const liveSuppressed = new Set<string>();
       for (const [k, exp] of Object.entries(s.suppressedSessions)) {
-        if (exp > nowTs) liveSuppressed.add(k);
+        if (exp > nowTs) liveSuppressed.add(k.startsWith(TEMP_KEY_PREFIX) ? k : cwdKey(k));
         else if (suppressedSessions === s.suppressedSessions) {
           suppressedSessions = { ...s.suppressedSessions };
         }
         if (exp <= nowTs && suppressedSessions !== s.suppressedSessions) delete suppressedSessions[k];
       }
-      const visible = liveSuppressed.size ? list.filter((x) => !liveSuppressed.has(x.path)) : list;
-      const base = hidden.size ? visible.filter((x) => !hidden.has(x.path)) : visible;
+      const matchKey = (p: string) => (p.startsWith(TEMP_KEY_PREFIX) ? p : cwdKey(p));
+      const visible = liveSuppressed.size ? list.filter((x) => !liveSuppressed.has(matchKey(x.path))) : list;
+      const base = hidden.size ? visible.filter((x) => !hidden.has(cwdKey(x.path))) : visible;
       // ② 保留本地独有条目（扫盘还看不到的）：
       //    - 尚未落盘的 temp 占位（__new_）——首条消息提交后才会落盘；
       //    - 刚迁移到真实 path、但 .jsonl 还没被扫盘看到的条目（pendingLocalSessions）。
       //    否则侧栏条目会闪一下消失。pending 有过期时间，过期后交给扫盘结果，防滞留。
       const now = nowTs;
       const keep = s.sessions.filter((x) => {
-        if (liveSuppressed.has(x.path)) return false;
-        if (base.some((y) => y.path === x.path)) return false;
+        if (liveSuppressed.has(matchKey(x.path))) return false;
+        if (base.some((y) => pathsEqual(y.path, x.path))) return false;
         if (x.path.startsWith(TEMP_KEY_PREFIX)) return true;
         if (s.uncommittedSessions[x.path]) return true; // 空的新会话：还没落盘也要留在侧栏
         const exp = s.pendingLocalSessions[x.path];
@@ -1284,8 +1354,8 @@ export const useApp = create<AppState>((set, get) => ({
   upsertSessionPlaceholder: (path, cwd) =>
     set((s) => {
       if (!path) return {};
-      // 已存在（如重入）则不重复插入
-      if (s.sessions.some((x) => x.path === path)) return {};
+      // 已存在（如重入或仅大小写不同）则不重复插入
+      if (s.sessions.some((x) => pathsEqual(x.path, path))) return {};
       const placeholder: SessionSummary = {
         path,
         id: path,
@@ -1432,6 +1502,8 @@ export const useApp = create<AppState>((set, get) => ({
       });
       return changed ? out : list;
     })();
+    const dedupedLastModel = dedupeRecordByPath(file.lastModelMap);
+    const dedupedSessionNames = dedupeRecordByPath(file.sessionNames);
     set({
       workspaces: migratedWorkspaces,
       archived: migratedArchived,
@@ -1439,7 +1511,7 @@ export const useApp = create<AppState>((set, get) => ({
       workspacesLoaded: true,
       removedCwds: file.removedCwds ?? [],
       lastModel: file.lastModel,
-      lastModelMap: file.lastModelMap ?? {},
+      lastModelMap: dedupedLastModel.record,
       enabledModels: migratedEnabledModels,
       systemPrompt: file.systemPrompt,
       appearance: migratedAppearance,
@@ -1447,15 +1519,17 @@ export const useApp = create<AppState>((set, get) => ({
       inputBehavior: file.inputBehavior ?? 'guide',
       intentTracing: Boolean(file.intentTracing),
       showIntermediateText: file.showIntermediateText ?? true,
-      sessionNames: file.sessionNames ?? {},
+      sessionNames: dedupedSessionNames.record,
     });
-    // 若发生过迁移（任何 id 改了格式）或 customCss 补上 id，立即写回磁盘
+    // 若发生过迁移（任何 id 改了格式）、customCss 补上 id 或清洗了大小写重复键，立即写回磁盘
     const dirty =
       migratedWorkspaces.some((w, i) => w.id !== file.workspaces[i]?.id) ||
       migratedArchived.some((w, i) => w.id !== (file.archived ?? [])[i]?.id) ||
       migratedCurrentId !== file.currentId ||
       normalizedCustomCss !== file.appearance?.customCss ||
-      migratedEnabledModels !== file.enabledModels;
+      migratedEnabledModels !== file.enabledModels ||
+      dedupedLastModel.changed ||
+      dedupedSessionNames.changed;
     if (dirty) get().persistWorkspaces();
   },
 
@@ -1516,7 +1590,10 @@ export const useApp = create<AppState>((set, get) => ({
   // ---- 每会话模型快照（展示层，运行时态）----
   setSessionModel: (sessionPath, m) => {
     if (!sessionPath) return;
-    set((s) => ({ sessionModels: { ...s.sessionModels, [sessionPath]: m } }));
+    set((s) => {
+      const key = resolveStoreSessionKey(s, sessionPath);
+      return { sessionModels: upsertByNormalizedKey(s.sessionModels, key, m) };
+    });
   },
 
   // ---- tempKey → 真实 sessionFile 绑定（2026-10-25）----
@@ -1590,20 +1667,26 @@ export const useApp = create<AppState>((set, get) => ({
   },
 
   setLastModelForSession: (sessionPath, m) => {
-    set((s) => ({
-      lastModel: m,
-      lastModelMap: { ...s.lastModelMap, [sessionPath]: m },
-      sessionModels: { ...s.sessionModels, [sessionPath]: m },
-    }));
+    set((s) => {
+      const key = resolveStoreSessionKey(s, sessionPath);
+      return {
+        lastModel: m,
+        lastModelMap: upsertByNormalizedKey(s.lastModelMap, key, m),
+        sessionModels: upsertByNormalizedKey(s.sessionModels, key, m),
+      };
+    });
     // 写回磁盘
     get().persistWorkspaces();
   },
 
   seedSessionModel: (sessionPath, m) => {
-    set((s) => ({
-      lastModelMap: { ...s.lastModelMap, [sessionPath]: m },
-      sessionModels: { ...s.sessionModels, [sessionPath]: m },
-    }));
+    set((s) => {
+      const key = resolveStoreSessionKey(s, sessionPath);
+      return {
+        lastModelMap: upsertByNormalizedKey(s.lastModelMap, key, m),
+        sessionModels: upsertByNormalizedKey(s.sessionModels, key, m),
+      };
+    });
     get().persistWorkspaces();
   },
 
@@ -1732,7 +1815,10 @@ export const useApp = create<AppState>((set, get) => ({
     })),
 
   renameSession: (path, name) => {
-    set((s) => ({ sessionNames: { ...s.sessionNames, [path]: name } }));
+    set((s) => {
+      const key = resolveStoreSessionKey(s, path);
+      return { sessionNames: upsertByNormalizedKey(s.sessionNames, key, name) };
+    });
     // 持久化到 workspaces.json（迁移 __new_ 临时 key 时 store 也会同步 key）
     get().persistWorkspaces();
   },
@@ -1846,28 +1932,30 @@ export const useApp = create<AppState>((set, get) => ({
   ensureOnline: async (sessionPath, opts) => {
     const s = get();
     if (!sessionPath) return false;
-    const ps = s.procStateMap[sessionPath];
+    const resolvedKey = resolveStoreSessionKey(s, sessionPath);
+    const ps = findByNormalizedKey(s.procStateMap, resolvedKey);
     if (ps?.status === 'online' && !opts?.model && !opts?.restore) return true;
     // temp 会话进程离线（被杀/淘汰/退出）时绝不直接 acquire：
     // tempKey 在磁盘上不存在，acquire 会全新 spawn 出第二个 .jsonl
     // （实证 2026-09-14 bet_zp：输入框聚焦 ensureOnline(tempKey) 裂出 01a0a048）。
     // 留给 onSend 的 resolveSessionKey 先迁移到落盘 realPath 再 acquire。
-    if (sessionPath.startsWith('__new_')) return false;
-    const session = s.sessions.find((x) => x.path === sessionPath);
+    if (resolvedKey.startsWith('__new_')) return false;
+    const session = s.sessions.find((x) => pathsEqual(x.path, resolvedKey));
     const ws = session && s.workspaces.find((w) => cwdKey(w.cwd) === cwdKey(session.cwd));
     const cwd = ws?.cwd ?? session?.cwd;
     if (!cwd) return false;
     const mode = ws?.approvalMode ?? 'yolo';
     try {
-      await window.omp.acquire(sessionPath, cwd, mode, opts);
+      const acq = await window.omp.acquire(resolvedKey, cwd, mode, opts);
+      const effectivePath = acq?.sessionPath || resolvedKey;
       get().setReady(true);
-      get().setProcState(sessionPath, { status: 'online' });
+      get().setProcState(effectivePath, { status: 'online' });
       return true;
     } catch (err) {
       const missingModel = parseModelRestoreError(err);
       if (missingModel) {
         get().setModelRestorePrompt({
-          sessionPath,
+          sessionPath: resolvedKey,
           cwd,
           approvalMode: mode,
           missingModel,
@@ -1878,15 +1966,16 @@ export const useApp = create<AppState>((set, get) => ({
     }
   },
   setProcState: (sessionPath, partial) =>
-    set((s) => ({
-      procStateMap: {
-        ...s.procStateMap,
-        [sessionPath]: {
-          ...(s.procStateMap[sessionPath] ?? { status: 'online', isStreaming: false, isAborting: false }),
+    set((s) => {
+      const key = resolveStoreSessionKey(s, sessionPath);
+      const prev = s.procStateMap[key] ?? findByNormalizedKey(s.procStateMap, key);
+      return {
+        procStateMap: upsertByNormalizedKey(s.procStateMap, key, {
+          ...(prev ?? { status: 'online', isStreaming: false, isAborting: false }),
           ...partial,
-        } as ProcState,
-      },
-    })),
+        } as ProcState),
+      };
+    }),
 
   pushToast: (text, level = 'info', opts) => {
     const id = ++toastSeq;
@@ -2144,7 +2233,7 @@ export const useApp = create<AppState>((set, get) => ({
     // 流式看门狗：任何经此分发的帧都算"进程活跃"信号（高频帧如 message_update 足以覆盖正常生成期）
     const now = Date.now();    // 多进程：每帧带 __sessionPath 标记属于哪个会话，直接按此路由到对应缓冲槽。
     // 不再依赖 ompCurrentPath 猜测（那是单进程时代的 hack）。
-    const rawTargetPath = (frame.__sessionPath as string | undefined) ?? '';
+    const rawTargetPath = resolveStoreSessionKey(s, (frame.__sessionPath as string | undefined) ?? '');
     if (!rawTargetPath) return; // 无会话标记的帧丢弃（不应发生）
     // sessionsMap 的 key 始终用原始格式（与 loadSessionMessages/appendUserMessage 一致），
     // 仅在 isDisplay 比较时归一化（__sessionPath 可能含 \ 而 currentSessionPath 含 /）。

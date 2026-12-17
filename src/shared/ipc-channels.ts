@@ -91,6 +91,7 @@ export const IPC = {
   OmpExit: 'omp:exit', // ({ sessionPath: string; code: number | null }) — 某会话进程退出
   OmpStderr: 'omp:stderr', // ({ sessionPath: string; line: string })
   OmpNotFound: 'omp:not-found', // (message: string) — omp 未找到时通知渲染进程
+  OmpSessionForked: 'omp:session-forked', // ({ parentPath: string; newPath: string }) — `-r` 恢复时 omp 因并发占用自动 continuationOf 分叉到新文件
 
   // 钩子（Hooks）管理
   OmpPickHookFiles: 'omp:pick-hook-files', // () => Promise<string[] | null> — 选择钩子 .ts 文件（多选）
@@ -281,6 +282,18 @@ export interface AcquireOptions {
   model?: string;
   /** true 时使用 `--restore <session>` 而非 `-r <session>`（omp 18.10.3+ 崩溃后真续跑中断回合） */
   restore?: boolean;
+}
+
+/** acquire 返回值：实际生效的 sessionPath（可能已规范为磁盘真实大小写，或因 -r continuationOf 分叉到新文件）。 */
+export interface AcquireResult {
+  sessionPath: string;
+  forkedFrom?: string;
+}
+
+/** `-r` 恢复时 omp 自动 continuationOf 分叉事件载荷。 */
+export interface SessionForkedPayload {
+  parentPath: string;
+  newPath: string;
 }
 
 /** 工作空间 = 一个目录 + 自定义显示名（用户可重命名） */
@@ -625,8 +638,8 @@ export interface OmpApi {
   // 不再强制 any/unknown 断言；preload 实现返回 Promise<any> 可安全赋给 Promise<T>。
   /** timeoutMs 可覆盖 FrameRouter 默认 5min 超时（0.5.21：看门狗对账传 3s，防僵死进程堆积 pending） */
   send<T = unknown>(sessionPath: string, cmd: RpcCommand, timeoutMs?: number): Promise<T>;
-  /** 懒拉起某会话的进程（历史会话带 -r 或 --restore 续接历史）。已在线则 no-op。 */
-  acquire(sessionPath: string, cwd: string, approvalMode?: ApprovalMode, opts?: AcquireOptions): Promise<void>;
+  /** 懒拉起某会话的进程（历史会话带 -r 或 --restore 续接历史）。已在线则复用并返回实际生效路径。 */
+  acquire(sessionPath: string, cwd: string, approvalMode?: ApprovalMode, opts?: AcquireOptions): Promise<AcquireResult | void>;
   /** 新建会话：spawn 不带 -c，返回新 sessionPath。
    *  tempKey 由渲染层生成并传入（先切指针再 spawn，消除新建空窗期），非法时主进程兜底自生成。 */
   newSessionForCwd(tempKey: string, cwd: string, approvalMode?: ApprovalMode): Promise<{ sessionPath: string }>;
@@ -664,9 +677,10 @@ export interface OmpApi {
   /** 某会话进程的 stderr 行 */
   onStderr(cb: (payload: { sessionPath: string; line: string }) => void): () => void;
   onNotFound(cb: (message: string) => void): () => void;
-  /** 通知主进程 renderer 就绪（多进程下不再直接起 omp，仅标记可响应 acquire） */
-  /** 通知主进程 renderer 就绪（issue 85：handler 为无参 no-op，不再接收 initialCwd 死参） */
-  notifyReady(): Promise<void>;
+  /** `-r` 恢复历史会话时 omp 自动 continuationOf 分叉到新文件（全端广播） */
+  onSessionForked?(cb: (payload: SessionForkedPayload) => void): () => void;
+  /** 通知主进程 renderer 就绪，并同步当前进程池中已在线的会话路径（桌面端 reload 同步在线态） */
+  notifyReady(): Promise<{ onlinePaths?: string[] } | void>;
 
   // 企微桥（wecom bridge）
   /** 桥状态 + 配置快照 */
