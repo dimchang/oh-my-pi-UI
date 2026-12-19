@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -9,6 +9,10 @@ import { Minimap } from './Minimap';
 import { isPreviewable, previewFileName } from '../../shared/preview-files';
 import {
   buildTurnBlocks,
+  computeTurnStats,
+  formatClock,
+  formatElapsed,
+  formatTokens,
   formatTurnSummary,
   groupTurns,
   stabilizeTurns,
@@ -75,41 +79,95 @@ function extractText(node: React.ReactNode): string {
   return '';
 }
 
-/** 正文里 markdown 代码块默认折叠（超过 ~6 行时收起） */
+/** 代码块默认折叠阈值：超过 19 行才折叠 */
+const CODE_COLLAPSE_LINES = 19;
+
+/** 从 React children 中提取代码语言名（例如 <code className="language-ts"> → "ts"）。 */
+function extractCodeLanguage(node: React.ReactNode): string {
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const found = extractCodeLanguage(item);
+      if (found) return found;
+    }
+    return '';
+  }
+  if (React.isValidElement(node)) {
+    const cls = (node.props as { className?: string }).className;
+    if (typeof cls === 'string') {
+      const m = /(?:^|\s)language-([^\s]+)/i.exec(cls);
+      if (m?.[1]) return m[1].toLowerCase();
+    }
+  }
+  return '';
+}
+
+function countCodeLines(text: string): number {
+  if (!text) return 0;
+  const trimmed = text.endsWith('\n') ? text.slice(0, -1) : text;
+  if (!trimmed) return 0;
+  return trimmed.split('\n').length;
+}
+
+/** 正文里 markdown 代码块卡片：语言顶栏 + 自动换行开关 + 复制按钮 + 超过 19 行渐隐折叠。 */
 const CollapsibleCodeBlock: React.FC<{
   children: React.ReactNode;
   node?: unknown;
-  /** 代码文本内容，用于稳定依赖检测（替代 children 引用，避免每渲染都做同步测量） */
+  /** 代码文本内容，用于行数统计与复制 */
   codeText?: string;
-}> = ({ children, node: _node, codeText }) => {
+  /** 可选语言名（未指定时尝试从子 <code> 的 className 提取） */
+  language?: string;
+}> = ({ children, node: _node, codeText = '', language }) => {
   const [expanded, setExpanded] = useState(false);
-  const [needsCollapse, setNeedsCollapse] = useState(false);
-  const preRef = useRef<HTMLPreElement>(null);
+  const [wrapOn, setWrapOn] = useState(false);
+  const [copied, setCopied] = useState(false);
 
-  useLayoutEffect(() => {
-    const el = preRef.current;
-    if (!el) return;
-    // 150px ≈ 120px max-height + padding；超出则显示折叠按钮。
-    // 依赖 codeText（字符串，稳定）而非 children（React element，每次渲染都是新引用）。
-    const shouldCollapse = el.scrollHeight > 150;
-    setNeedsCollapse((prev) => (prev === shouldCollapse ? prev : shouldCollapse));
-  }, [codeText]);
+  const lang = language || extractCodeLanguage(children);
+  const lineCount = countCodeLines(codeText);
+  const needsCollapse = lineCount > CODE_COLLAPSE_LINES;
+  const isCollapsed = needsCollapse && !expanded;
+
+  const copyCode = () => {
+    const clean = codeText.endsWith('\n') ? codeText.slice(0, -1) : codeText;
+    void window.omp.copyText(clean).then(() => {
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1400);
+    }).catch(() => undefined);
+  };
 
   return (
-    <div className="collapsible-pre-wrap">
-      <pre
-        ref={preRef}
-        style={needsCollapse && !expanded ? { maxHeight: 120, overflow: 'hidden' } : undefined}
-      >
-        {children}
-      </pre>
+    <div className={`code-card${isCollapsed ? ' is-collapsed' : ''}${wrapOn ? ' wrap-on' : ''}`}>
+      <div className="code-card-head">
+        <span className="code-card-lang">{lang || 'text'}</span>
+        <div className="code-card-actions">
+          <button
+            type="button"
+            className={`code-action-btn${wrapOn ? ' active' : ''}`}
+            onClick={(e) => { e.preventDefault(); setWrapOn((v) => !v); }}
+            title="切换代码自动换行"
+          >
+            自动换行
+          </button>
+          <button
+            type="button"
+            className={`code-action-btn${copied ? ' active' : ''}`}
+            onClick={(e) => { e.preventDefault(); copyCode(); }}
+            title="复制代码"
+          >
+            {copied ? '✓ 已复制' : '复制'}
+          </button>
+        </div>
+      </div>
+      <div className="code-card-body">
+        <pre>{children}</pre>
+        {isCollapsed && <div className="code-fade" />}
+      </div>
       {needsCollapse && (
         <button
-          className="collapsible-pre-toggle"
+          className="code-fold-btn"
           onClick={(e) => { e.preventDefault(); setExpanded((v) => !v); }}
           type="button"
         >
-          {expanded ? '收起 ▲' : '展开 ▼'}
+          {expanded ? '收起代码 ▴' : `展开完整代码（共 ${lineCount} 行）▾`}
         </button>
       )}
     </div>
@@ -149,6 +207,11 @@ const MARKDOWN_COMPONENTS: Components = {
   a: MarkdownLink,
   pre: ({ children }) => (
     <CollapsibleCodeBlock codeText={extractText(children)}>{children}</CollapsibleCodeBlock>
+  ),
+  table: ({ children, ...props }) => (
+    <div className="md-table-wrap">
+      <table {...props}>{children}</table>
+    </div>
   ),
 };
 
@@ -211,8 +274,8 @@ function looksLikeFileContent(text: string): boolean {
   const nonEmpty = lines.filter((l) => l.trim() !== '');
   if (nonEmpty.length < 2) return false;
   const first = nonEmpty[0]!.trim();
-  // 常见源码/注释开头（`#` 排除 markdown 标题 `# xx` / `## xx`）
-  if (/^(\/\*\*?|\/\/|#(?!#*\s)|import\b|export\b|function\b|class\b|const\b|let\b|var\b|package\b|using\b|module\b|<\?xml|^[\[\{])/.test(first)) {
+  // 常见源码/注释开头（避免把 [结论]、{注意}、#1 标题 等普通中文段落误判成源码）
+  if (/^(\/\*\*?|\/\/|#(?:!|include\b|define\b|pragma\b|ifdef\b|ifndef\b|endif\b)|import\b|export\b|function\b|class\b|const\b|let\b|var\b|package\b|using\b|module\b|<\?xml|\{\s*(?:"|$)|\[\s*(?:\{|"|\]|$))/.test(first)) {
     return true;
   }
   // grep / glob 结果行：path[:line:content] 或纯路径
@@ -378,7 +441,8 @@ const FoldBlockView = React.memo(
     streaming: boolean;
   }) {
     const [open, setOpen] = useState(false);
-    const summary = formatTurnSummary(stats);
+    const fullSummary = formatTurnSummary(stats);
+    const primaryTitle = stats.steps > 0 ? `思考过程 · ${stats.steps} 步` : '思考过程';
     const liveHint = streaming ? liveFoldStatus(parts) : '';
     let thinkingDurationMs = 0;
     for (const p of parts) {
@@ -386,16 +450,31 @@ const FoldBlockView = React.memo(
         thinkingDurationMs += p.duration;
       }
     }
-    const thinkingDurationHint =
-      !streaming && thinkingDurationMs > 0
-        ? ` · 已思考 ${thinkingDurationMs >= 1000 ? `${(thinkingDurationMs / 1000).toFixed(1)}s` : `${Math.round(thinkingDurationMs)}ms`}`
-        : '';
+    const metaItems: string[] = [];
+    if (stats.thinkingTokens > 0) metaItems.push(`思考 ${formatTokens(stats.thinkingTokens)}`);
+    if (stats.outputTokens > 0) metaItems.push(`输出 ${formatTokens(stats.outputTokens)}`);
+    if (stats.durationMs > 0) metaItems.push(`${(stats.durationMs / 1000).toFixed(1)}s`);
+    if (!streaming && thinkingDurationMs > 0) {
+      metaItems.push(
+        `已思考 ${thinkingDurationMs >= 1000 ? `${(thinkingDurationMs / 1000).toFixed(1)}s` : `${Math.round(thinkingDurationMs)}ms`}`,
+      );
+    }
+    if (stats.startAt !== undefined && stats.endAt !== undefined && stats.endAt >= stats.startAt) {
+      metaItems.push(`总用时 ${formatElapsed(stats.endAt - stats.startAt)}`);
+    }
+    const metaText = metaItems.join(' · ');
     return (
       <details
         className="thinking narration"
         onToggle={(e) => setOpen(e.currentTarget.open)}
       >
-        <summary>{streaming ? '⏳ ' : ''}{summary}{thinkingDurationHint}{liveHint ? ` · ${liveHint}` : ''}</summary>
+        <summary title={fullSummary}>
+          <span className="thinking-summary-left">
+            <span className="thinking-caret" aria-hidden="true">▸</span>
+            <span>{streaming ? '⏳ ' : ''}{primaryTitle}{liveHint ? ` · ${liveHint}` : ''}</span>
+          </span>
+          {metaText && <span className="thinking-summary-meta">{metaText}</span>}
+        </summary>
         {open && (
           <div className="thinking-body markdown">
             {parts.map((p, i) => {
@@ -423,13 +502,29 @@ const FoldBlockView = React.memo(
  *  - Fix B：流式期间 markdown 全量重解析按 300ms 节流，streaming 结束立即透传最终文本；
  *  - 已完成的中间正文段在后续步骤流式推进时通过 memo 完全跳过重渲。 */
 const TextBlockView = React.memo(
-  function TextBlockView({ parts, streaming }: { parts: TextPart[]; streaming: boolean }) {
+  function TextBlockView({
+    parts,
+    streaming,
+    isNarration,
+  }: {
+    parts: TextPart[];
+    streaming: boolean;
+    isNarration: boolean;
+  }) {
     const throttled = useThrottledValue(parts, streaming ? 300 : 0);
     const shown = streaming ? throttled : parts;
+    if (isNarration) {
+      return (
+        <div className="msg-narration">
+          <TextParts parts={shown} />
+        </div>
+      );
+    }
     return <TextParts parts={shown} />;
   },
   (prev, next) =>
     prev.streaming === next.streaming
+    && prev.isNarration === next.isNarration
     && prev.parts.length === next.parts.length
     && prev.parts.every((p, i) => p.text === next.parts[i]?.text),
 );
@@ -468,6 +563,36 @@ const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMe
     }
     return out;
   }, [msgs]);
+  const [copiedAnswer, setCopiedAnswer] = useState(false);
+  const copyableAnswer = useMemo(() => {
+    const textBlocks = blocks.filter((b): b is Extract<typeof b, { kind: 'text' }> => b.kind === 'text');
+    if (textBlocks.length === 0) return '';
+    const finalParts = textBlocks.flatMap((b) => b.parts).filter((p) => !p.narration && p.text.trim() !== '');
+    const source = finalParts.length > 0 ? finalParts : textBlocks.flatMap((b) => b.parts).filter((p) => p.text.trim() !== '');
+    return source.map((p) => p.text).join('\n\n');
+  }, [blocks]);
+
+  const turnMeta = useMemo(() => {
+    if (streaming) return '';
+    const s = computeTurnStats(msgs);
+    const parts: string[] = [];
+    if (s.startAt !== undefined && s.endAt !== undefined && s.endAt >= s.startAt) {
+      parts.push(`总用时 ${formatElapsed(s.endAt - s.startAt)}`);
+      parts.push(formatClock(s.endAt).slice(0, 5));
+    } else if (s.durationMs > 0) {
+      parts.push(`${(s.durationMs / 1000).toFixed(1)}s`);
+    }
+    return parts.join(' · ');
+  }, [msgs, streaming]);
+
+  const copyAnswer = () => {
+    if (!copyableAnswer) return;
+    void window.omp.copyText(copyableAnswer).then(() => {
+      setCopiedAnswer(true);
+      setTimeout(() => setCopiedAnswer(false), 1400);
+    }).catch(() => undefined);
+  };
+
   return (
     <div
       className="message assistant"
@@ -477,12 +602,17 @@ const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMe
       <div className="msg-role assistant" style={error ? { color: 'var(--red)' } : undefined}>
         MyPi{error ? ' · 出错' : ''}
       </div>
-      <div className="msg-body">
-        {blocks.map((b) =>
+      <div className="msg-body markdown">
+        {blocks.map((b, idx) =>
           b.kind === 'fold' ? (
             <FoldBlockView key={b.key} parts={b.parts} stats={b.stats} streaming={b.streaming} />
           ) : (
-            <TextBlockView key={b.key} parts={b.parts} streaming={b.streaming} />
+            <TextBlockView
+              key={b.key}
+              parts={b.parts}
+              streaming={b.streaming}
+              isNarration={idx < blocks.length - 1 && b.parts.every((p) => Boolean(p.narration))}
+            />
           ),
         )}
         {producedFiles.length > 0 && (
@@ -501,7 +631,21 @@ const AssistantTurn = React.memo(function AssistantTurn({ msgs }: { msgs: ChatMe
             ))}
           </div>
         )}
-        {streaming && <span style={{ color: 'var(--text-faint)' }}>▍</span>}
+        {streaming && <span className="streaming-cursor" aria-hidden="true">▍</span>}
+        {!streaming && copyableAnswer && (
+          <div className="asst-footer">
+            <button
+              type="button"
+              className={`asst-action-btn${copiedAnswer ? ' copied' : ''}`}
+              onClick={copyAnswer}
+              title={copiedAnswer ? '已复制回答' : '复制回答内容'}
+            >
+              <Icon name="copy" size={13} />
+              <span>{copiedAnswer ? '已复制' : '复制回答'}</span>
+            </button>
+            {turnMeta && <span className="asst-footer-meta">{turnMeta}</span>}
+          </div>
+        )}
       </div>
     </div>
   );

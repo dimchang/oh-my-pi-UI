@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useApp, isImageFile, connTone, connDetail, type Attachment, type ConnTone } from '../store';
 import { rpc } from '../rpc-client';
 import { ModelPicker } from './ModelPicker';
@@ -94,6 +94,118 @@ export function resolveInputEnterAction(
     return isStreaming ? inputBehavior : 'send';
   }
   return 'ignore';
+}
+
+/** 将各类换行/软换行控制符（CRLF、CR、Word/Excel/PDF 常见 VT/LS/PS/NEL/FF）统一规整为 \n。 */
+export function normalizeLineBreaks(text: string): string {
+  return text.replace(/\r\n|\r|[\u000b\u000c\u0085\u2028\u2029]/g, '\n');
+}
+
+function decodeHtmlEntities(s: string): string {
+  return s
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#x([0-9a-f]+);/gi, (_m, hex: string) => {
+      const cp = parseInt(hex, 16);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    })
+    .replace(/&#(\d+);/g, (_m, dec: string) => {
+      const cp = parseInt(dec, 10);
+      return Number.isFinite(cp) ? String.fromCodePoint(cp) : '';
+    });
+}
+
+/** 从剪贴板 HTML（表格 <tr><td>、<br>、<p>/<div>/<li>）提取保留换行与列分隔的纯文本。 */
+export function htmlToPlainMultiline(html: string): string {
+  if (!html) return '';
+  let s = html
+    .replace(/<!--[\s\S]*?-->/g, '')
+    .replace(/<(?:head|style|script|title|meta|link)\b[^>]*>[\s\S]*?<\/(?:head|style|script|title)>/gi, '')
+    .replace(/<(?:meta|link)\b[^>]*\/?>/gi, '');
+
+  // HTML 源码自身的排版换行/缩进不应产生多余换行（保留 <pre> 内的真实换行）
+  const preBlocks: string[] = [];
+  s = s.replace(/<pre\b[^>]*>[\s\S]*?<\/pre>/gi, (m) => {
+    const idx = preBlocks.length;
+    preBlocks.push(m.replace(/^<pre\b[^>]*>|<\/pre>$/gi, ''));
+    return `\n__OMP_PRE_${idx}__\n`;
+  });
+
+  s = s
+    .replace(/\r\n|\r|\n/g, ' ')
+    // 表格单元格内末尾包裹的 </p>/</div> 不应叠加额外换行
+    .replace(/<\/(?:p|div)>\s*(?=<\/t[dh]>)/gi, '')
+    // 表格单元格之间用 \t 分隔，行尾用 \n 分隔（避免 </tr> 与 <tr> 叠加产生多余空行）
+    .replace(/<\/t[dh]>\s*<t[dh]\b[^>]*>/gi, '\t')
+    .replace(/<\/tr>\s*/gi, '\n')
+    // 显式换行与块级元素闭合边界转 \n
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<hr\s*\/?>/gi, '\n')
+    .replace(/<\/(?:p|div|li|h[1-6]|blockquote|section|article|header|footer|table)>/gi, '\n')
+    // 去掉其余标签
+    .replace(/<[^>]+>/g, '');
+
+  s = decodeHtmlEntities(s);
+  s = normalizeLineBreaks(s);
+  // 单元格内嵌 <p>/<div> 闭合产生的换行紧贴 \t 时，还原为同行制表符分隔
+  s = s.replace(/[ \f]*\n+[ \f]*\t/g, '\t').replace(/\t[ \f]*\n+[ \f]*/g, '\t');
+  s = s.replace(/__OMP_PRE_(\d+)__/g, (_m, idx: string) => {
+    const raw = preBlocks[Number(idx)] ?? '';
+    return normalizeLineBreaks(decodeHtmlEntities(raw.replace(/<[^>]+>/g, '')));
+  });
+
+  const lines = s.split('\n').map((line) => line.replace(/[ \f]+/g, ' ').replace(/^ | $/g, ''));
+  // 去掉首尾因包裹标签产生的空行，压缩连续超过 2 个空行
+  while (lines.length > 0 && lines[0] === '') lines.shift();
+  while (lines.length > 0 && lines[lines.length - 1] === '') lines.pop();
+  const compacted: string[] = [];
+  let blankRun = 0;
+  for (const line of lines) {
+    if (line === '') {
+      blankRun += 1;
+      if (blankRun <= 1) compacted.push('');
+    } else {
+      blankRun = 0;
+      compacted.push(line);
+    }
+  }
+  return compacted.join('\n');
+}
+
+/** 判断剪贴板是否应按图片附件处理：仅当含图片且没有有效纯文本时拦为图片，
+ *  避免 Excel / WPS / Word 复制表格时附带的预览位图把表格文本顶掉。 */
+export function shouldHandleAsImagePaste(hasImageItem: boolean, plainText: string): boolean {
+  return hasImageItem && plainText.trim() === '';
+}
+
+/** 规整粘贴文本并恢复丢失的换行（如软件写入非标准换行符，或 text/plain 被压成单行但 text/html 保留了表格/换行）。 */
+export function resolvePastedText(
+  plain: string,
+  html: string,
+): { text: string; needsManualInsert: boolean } {
+  const normalizedPlain = normalizeLineBreaks(plain);
+  const standardPlain = plain.replace(/\r\n/g, '\n');
+
+  if (normalizedPlain.includes('\n')) {
+    return {
+      text: normalizedPlain,
+      needsManualInsert: normalizedPlain !== standardPlain,
+    };
+  }
+
+  // plain 被压成单行，但 HTML 剪贴板包含表格行/换行/块级标签 → 从 HTML 还原多行结构
+  if (html && /<(?:tr|br|p|div|li|h[1-6]|blockquote)\b/i.test(html)) {
+    const fromHtml = htmlToPlainMultiline(html);
+    if (fromHtml.includes('\n')) {
+      return { text: fromHtml, needsManualInsert: true };
+    }
+  }
+
+  return { text: normalizedPlain, needsManualInsert: false };
 }
 
 export const InputBox: React.FC<{
@@ -208,10 +320,9 @@ export const InputBox: React.FC<{
     ta.style.height = 'auto';
     ta.style.height = Math.min(ta.scrollHeight, maxInputHeight()) + 'px';
   };
-  // 高度跟随 draft 值驱动（而非 onChange 里同步测量）：effect 执行时 React 已把新值写入 DOM，
-  // scrollHeight 测量准确。修复 onChange 时序 bug——整段粘贴/回填长文本时输入框不扩展。
+  // 高度跟随 draft 值驱动（useLayoutEffect 在绘制前同步测量，避免粘贴多行文本时出现单行闪烁）。
   // 副作用：提交清空 draft 后也走这里，自动缩回初始 2 行。
-  useEffect(() => {
+  useLayoutEffect(() => {
     autoGrow();
   }, [draft]);
 
@@ -253,23 +364,55 @@ export const InputBox: React.FC<{
     }
   };
 
-  // 粘贴：仅当剪贴板含 image/* 才拦截；纯文本粘贴完全不拦（防回归：文本复制/粘贴行为不变）
+  // 在光标处插入规整后的多行文本并同步草稿与光标位置
+  const insertTextAtSelection = (ta: HTMLTextAreaElement, text: string) => {
+    const start = ta.selectionStart ?? ta.value.length;
+    const end = ta.selectionEnd ?? start;
+    const next = ta.value.slice(0, start) + text + ta.value.slice(end);
+    const caret = start + text.length;
+    setDraft(next);
+    setSelIdx(0);
+    requestAnimationFrame(() => {
+      const el = taRef.current;
+      if (!el) return;
+      el.selectionStart = caret;
+      el.selectionEnd = caret;
+      autoGrow();
+    });
+  };
+
+  // 粘贴：
+  // 1) 纯图片（无有效纯文本）→ 拦截并保存为图片附件；Excel/WPS/Word 复制表格同时带 text/plain 与 image/* 时优先粘贴文本；
+  // 2) 非标准换行符（VT/LS/PS/NEL/CR）或 text/plain 丢失换行而 text/html 保留表格/换行 → 规整为 \n 后手动插入；
+  // 3) 常规纯文本不拦截，保持原生撤销栈与粘贴行为。
   const onPaste = async (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
-    const items = e.clipboardData?.items;
-    if (!items) return;
-    const imageItems = Array.from(items).filter((it) => it.type.startsWith('image/'));
-    if (imageItems.length === 0) return;
-    e.preventDefault(); // 同步拦截，避免图片被塞进文本框
-    // DataTransferItem 只在事件同步派发期间可读：首个 await 之后 getAsFile() 返回 null、
-    // type 变空串，必须先同步取出全部文件与类型（否则多图只存第一张、扩展名恒为 png）
-    const files = imageItems.map((it) => ({ blob: it.getAsFile(), type: it.type }));
-    const MAX = 10 * 1024 * 1024;
-    for (const { blob, type } of files) {
-      if (!blob) continue;
-      if (blob.size > MAX) { console.warn('粘贴的图片超过 10MB，已忽略'); continue; }
-      const buf = await blob.arrayBuffer();
-      const ext = (type.split('/')[1] || 'png').toLowerCase().replace(/[^a-z0-9]/g, '');
-      await addImageAttachment(buf, ext);
+    const cd = e.clipboardData;
+    if (!cd) return;
+    const items = cd.items;
+    const plain = cd.getData('text/plain') || '';
+    const html = cd.getData('text/html') || '';
+    const imageItems = items ? Array.from(items).filter((it) => it.type.startsWith('image/')) : [];
+
+    if (shouldHandleAsImagePaste(imageItems.length > 0, plain)) {
+      e.preventDefault(); // 同步拦截，避免图片被塞进文本框
+      // DataTransferItem 只在事件同步派发期间可读：首个 await 之后 getAsFile() 返回 null、
+      // type 变空串，必须先同步取出全部文件与类型（否则多图只存第一张、扩展名恒为 png）
+      const files = imageItems.map((it) => ({ blob: it.getAsFile(), type: it.type }));
+      const MAX = 10 * 1024 * 1024;
+      for (const { blob, type } of files) {
+        if (!blob) continue;
+        if (blob.size > MAX) { console.warn('粘贴的图片超过 10MB，已忽略'); continue; }
+        const buf = await blob.arrayBuffer();
+        const ext = (type.split('/')[1] || 'png').toLowerCase().replace(/[^a-z0-9]/g, '');
+        await addImageAttachment(buf, ext);
+      }
+      return;
+    }
+
+    const resolved = resolvePastedText(plain, html);
+    if (resolved.needsManualInsert && resolved.text) {
+      e.preventDefault();
+      insertTextAtSelection(e.currentTarget, resolved.text);
     }
   };
 
